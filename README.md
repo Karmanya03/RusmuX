@@ -37,17 +37,27 @@ No tabs, panes, GPU renderer, font shaping, terminal image protocols, or complet
 
 ## Get it running
 
-You need Rust 1.88+ and a working Linux or macOS desktop development environment. From a source checkout, the installer builds RusmuX, adds it to your user PATH, and installs the app icons:
+You need Git, Rust 1.88+, and a working Linux or macOS desktop development environment. On Linux, install the native build packages first (Debian, Ubuntu, or Kali example):
 
 ```sh
-sh ./scripts/install.sh
+sudo apt update && sudo apt install -y build-essential pkg-config libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 ```
 
-On supported Linux distributions it can also set `x-terminal-emulator`, which uses `sudo`. Skip that system-wide setting with:
+On macOS, install Xcode Command Line Tools with `xcode-select --install`. Install Rust with [rustup](https://rust-lang.org/tools/install) if needed.
+
+**One-line install:** this clones the latest `main`, builds RusmuX, installs the app and icons, adds `~/.local/bin` to your detected shell profile, and launches no remote script. Run it in your Linux or macOS terminal:
 
 ```sh
-sh ./scripts/install.sh --no-default
+git clone --depth 1 https://github.com/Karmanya03/RusmuX.git "$HOME/RusmuX" && (cd "$HOME/RusmuX" && sh scripts/install.sh)
 ```
+
+On supported Linux distributions, the installer also sets `x-terminal-emulator` and asks for `sudo` to install its system alternative. To skip that system-wide change, use this version instead:
+
+```sh
+git clone --depth 1 https://github.com/Karmanya03/RusmuX.git "$HOME/RusmuX" && (cd "$HOME/RusmuX" && sh scripts/install.sh --no-default)
+```
+
+The source checkout stays at `~/RusmuX`. To update and reinstall later, run `git -C "$HOME/RusmuX" pull --ff-only && (cd "$HOME/RusmuX" && sh scripts/install.sh)`.
 
 Then open a new shell and run:
 
