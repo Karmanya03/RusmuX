@@ -1,0 +1,34 @@
+# Rust build output and test artifacts
+/target/
+/dist/
+/build/
+/coverage/
+/criterion/
+*.profraw
+*.dmp
+*.core
+*.log
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.envrc
+.secrets/
+.cargo/
+credentials.*
+secrets.*
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.rs.bk

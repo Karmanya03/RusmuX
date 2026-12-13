@@ -1,0 +1,122 @@
+# Rusmux architecture
+
+This document describes the implementation that exists in this repository. The code is currently concentrated in `src/main.rs`; the conceptual boundaries below are intended to guide its next extraction into modules as features grow.
+
+## System view
+
+```mermaid
+flowchart LR
+    User[Keyboard, mouse, window manager]
+    UI[winit window and event loop]
+    Input[Input and clipboard handling]
+    PTY[portable-pty master]
+    Shell[User shell or command]
+    Reader[PTY reader thread]
+    Parser[vt100 screen parser]
+    Callbacks[Terminal callbacks]
+    Renderer[Cell renderer]
+    Font[swash/Skrifa font scaler and glyph cache]
+    Buffer[softbuffer framebuffer]
+
+    User --> UI
+    UI --> Input
+    Input --> PTY
+    PTY <--> Shell
+    Shell --> PTY
+    PTY --> Reader
+    Reader -->|event-loop user event| UI
+    UI --> Parser
+    Parser --> Callbacks
+    Parser --> Renderer
+    Font --> Renderer
+    Renderer --> Buffer
+    Buffer --> UI
+```
+
+The PTY master is the boundary between the emulator and the child process. The shell sees a terminal device, not a pipe, so interactive programs can use normal terminal input, output, and resize behavior.
+
+## Output and redraw sequence
+
+```mermaid
+sequenceDiagram
+    participant P as Shell process
+    participant T as PTY master
+    participant R as Reader thread
+    participant E as winit event loop
+    participant V as vt100 parser
+    participant G as Cell renderer
+    participant S as softbuffer surface
+
+    P->>T: terminal bytes / ANSI sequences
+    T->>R: read available bytes
+    R->>E: send user event
+    E->>V: parse bytes into screen state
+    V-->>E: title callback or updated screen
+    E->>G: request redraw
+    G->>S: paint cells and cursor
+    S-->>E: present framebuffer
+```
+
+Input travels in the opposite direction: window key or paste events are encoded as terminal bytes and written to the PTY master. A window resize updates the PTY size and resizes the parser grid. Scrollback and selection are frontend state layered on the parser's screen.
+
+## Responsibilities and ownership
+
+| Area | Current implementation | Responsibility |
+|---|---|---|
+| Window/events | `winit` | Window lifecycle, keyboard, mouse, resize, focus, and redraw events |
+| PTY/process | `portable-pty` | Create a native PTY, spawn the selected shell, read output off the UI thread, write user input, and propagate terminal dimensions |
+| Terminal state | `vt100` | Parse terminal output into a cell grid with colors, cursor, alternate screen, and scrollback |
+| Terminal callbacks | `TerminalCallbacks` | Capture OSC window-title changes for the window title |
+| Rendering | `swash`/`skrifa` + `softbuffer` | Rasterize text into a CPU framebuffer, cache glyph masks, draw cell colors/cursor/selection, and present pixels |
+| Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
+| CLI | `clap` | Parse shell selection and command arguments |
+
+The event loop owns `App` and `Terminal`. The reader thread owns its PTY reader and sends immutable byte chunks through a bounded 64-item synchronous channel, then sends a small winit wakeup event. At 16 KiB per read, queued PTY output is capped near 1 MiB; if the UI falls behind, the reader blocks and PTY backpressure slows the child instead of growing an unbounded event queue. The child-watcher thread waits for the shell and updates a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of the screen grid.
+
+## Startup and runtime flow
+
+1. Parse `--shell` and trailing command arguments. If no shell is specified, use `$SHELL`; otherwise let `portable-pty` select the platform default program.
+2. Create a native window, softbuffer context/surface, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
+3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
+4. Parse PTY output on the event loop. Render the current visible grid when the window requests a redraw.
+5. On resize, update the PTY and parser dimensions. On close, mark the session inactive and exit the event loop; dropping the PTY master lets the platform PTY implementation clean up the terminal side.
+
+## Failure handling
+
+- **Window or graphics setup:** startup returns an error with context if event-loop/window creation or softbuffer setup fails; framebuffer resize/map/present errors are reported and close the app.
+- **Font discovery:** `RUSMUX_FONT` is tried first, followed by known Linux/macOS monospace font paths. Font reads are capped at 64 MiB. If an explicit font cannot be read or parsed, startup fails with its path and error; if no fallback font parses, startup requests `RUSMUX_FONT`.
+- **PTY and process startup:** PTY open, reader/writer creation, shell spawn, and worker-thread spawn each return contextual startup errors.
+- **PTY I/O:** read failure ends the reader thread; write/flush failure is logged without panicking the UI thread.
+- **Resize:** invalid zero-sized dimensions are ignored; PTY resize errors are logged and the parser grid remains at its prior size.
+- **Clipboard:** clipboard initialization is optional. If the OS clipboard is unavailable, terminal input and display still work; paste/copy operations simply have no clipboard data source.
+- **Mutex recovery:** poisoned shared state is recovered with `into_inner()` so a previous thread panic does not automatically panic the UI loop.
+
+## Platform and installation model
+
+```mermaid
+flowchart TD
+    Start[Run scripts/install.sh] --> Kernel{uname kernel}
+    Kernel -->|Linux| Distro[Read /etc/os-release]
+    Kernel -->|Darwin| Mac[Create ~/Applications/Rusmux.app]
+    Distro --> UserBin[Install to ~/.local/bin]
+    Mac --> UserBin
+    UserBin --> Profile[Add ~/.local/bin to detected shell profile once]
+    UserBin --> Desktop[Linux: write user desktop entry]
+    Distro --> OptIn{--no-default?}
+    OptIn -->|Yes| Done[Finish user install]
+    OptIn -->|No, supported alternatives tool| System[Install /usr/local/bin/rusmux with sudo]
+    System --> Default[Select x-terminal-emulator alternative]
+    OptIn -->|No, unsupported distro| Manual[Keep install; print desktop-specific instructions]
+```
+
+The installer performs a user install and attempts to set Linux's `x-terminal-emulator` default on supported distro families. That step installs a system copy with `sudo` and changes a system-wide alternatives link; pass `--no-default` to skip it. Debian-family systems commonly expose `x-terminal-emulator` through `update-alternatives`; Fedora/RHEL-family systems use the `alternatives` tool, but desktop launchers can also store their own terminal preference. macOS receives an app bundle and a PATH command; there is no universal supported command-line API to replace Terminal.app as the default terminal for all applications.
+
+## Current design limits
+
+The renderer is a software framebuffer, not a GPU renderer. `vt100` supplies a useful screen parser but Rusmux does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, or Kitty/Sixel/iTerm2 image protocols. Tabs, panes, configuration profiles, and a multi-platform release/update channel are also absent. These are known design gaps, not hidden optional modules.
+
+The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
+
+The app's font rasterizer was moved to `swash`/`skrifa`; `cargo audit` still reports `ttf-parser` as unmaintained through the Linux-only `winit -> sctk-adwaita -> ab_glyph` dependency chain. See [SECURITY.md](SECURITY.md) for the audited status and handling plan.
+
+Before adding tabs or image protocols, split `src/main.rs` into modules for `app`, `pty`, `terminal`, `input`, `render`, `config`, and `platform`. Keep the event loop as the only owner of mutable terminal state, and preserve the PTY byte-stream boundary so shell compatibility remains independent of the renderer. Performance work and proposed distinctive features are tracked in [ROADMAP.md](ROADMAP.md).

@@ -1,0 +1,76 @@
+# Test Rusmux in Kali Linux on VMware
+
+This is a native Linux GUI test. Run it from Kali's logged-in desktop session, not from a text-only TTY or an SSH session without display forwarding.
+
+## 1. Prepare the VM
+
+Use a Kali VMware image or VM with a desktop environment. The prebuilt Kali VMware image normally includes `open-vm-tools` and `open-vm-tools-desktop`. For a manually installed guest, install them if needed:
+
+```sh
+sudo apt update
+sudo apt install -y open-vm-tools open-vm-tools-desktop fuse
+sudo reboot
+```
+
+Kali's VMware guide recommends the distro's `open-vm-tools` packages. Its current VMware guest guide also recommends disabling VMware's **Accelerated 3D graphics** if you encounter display issues. Rusmux currently uses a CPU framebuffer, so it does not need 3D acceleration.
+
+## 2. Get the source into Kali
+
+After the GitHub repository exists, the simplest path is:
+
+```sh
+git clone https://github.com/YOUR-USERNAME/Rusmux.git
+cd Rusmux
+```
+
+Replace `YOUR-USERNAME` with the GitHub account or organization that owns the repository. Before that repository exists, transfer the workspace with a VMware shared folder. Kali's shared-folder helper can be installed in `kali-tweaks` under **Virtualization**; then mount the share and copy the source to Kali's local disk (exclude `target/`, which contains host build artifacts):
+
+```sh
+sudo mount-shared-folders
+rsync -a --exclude target/ /mnt/hgfs/Rusmux/ "$HOME/Rusmux/"
+cd "$HOME/Rusmux"
+```
+
+If the shared folder has a different name, use its actual directory under `/mnt/hgfs/`. Building on Kali's local disk avoids cross-filesystem build and permission issues.
+
+## 3. Install build tools
+
+Install native build packages and Rust:
+
+```sh
+sudo apt update
+sudo apt install -y build-essential pkg-config libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+rustc --version
+cargo --version
+```
+
+Rust 1.88 or newer is required. The `rustup` command above is the official Rust installer. If Rust is already installed, update the stable toolchain with `rustup update stable` instead.
+
+## 4. Build and launch
+
+```sh
+cargo test --locked
+cargo run --release
+```
+
+The tests run without opening a window. `cargo run --release` should open Rusmux in a separate desktop window and start Kali's configured shell inside it. Run `rusmux --shell /bin/bash` to select Bash explicitly.
+
+## 5. Exercise terminal behavior
+
+In Rusmux, try these checks:
+
+```sh
+printf 'normal \033[31mred\033[0m \033[1;32mbold green\033[0m\n'
+printf '\033]2;Rusmux title test\007'
+seq 1 1000
+```
+
+- Confirm ANSI colors and bold text render.
+- Resize the window and check that the shell prompt and `stty size` follow the new grid.
+- Scroll up and down through the numbered output.
+- Drag to select text, then use Ctrl+C to copy and Ctrl+V to paste. Ctrl+C without a selection should send the normal interrupt byte to the shell.
+- Type `exit` to close the shell, then close the Rusmux window.
+
+If the window fails to open, confirm this is the desktop session and that `echo "$DISPLAY $WAYLAND_DISPLAY"` shows a display. If a graphics error persists in VMware, power off the VM and try with **Accelerated 3D graphics** disabled. Keep the VM snapshot available while testing; this app is early-stage and is not yet a replacement for Kali's bundled terminal.
