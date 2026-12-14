@@ -152,9 +152,13 @@ impl KittyGraphics {
         let Some((&b'G', remainder)) = apc.split_first() else {
             return;
         };
-        let (header, payload) = remainder
-            .split_once(|byte| *byte == b';')
-            .unwrap_or((remainder, &[]));
+        let (header, payload) =
+            if let Some(separator) = remainder.iter().position(|byte| *byte == b';') {
+                let (header, payload_with_separator) = remainder.split_at(separator);
+                (header, &payload_with_separator[1..])
+            } else {
+                (remainder, &[] as &[u8])
+            };
         let params = parse_params(header);
         let more = params
             .get("m")
