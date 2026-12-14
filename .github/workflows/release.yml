@@ -64,7 +64,7 @@ jobs:
       - name: Build dynamic musl binary in Alpine
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -w /workspace alpine:3.22 sh -euxc '
-            apk add --no-cache binutils ca-certificates curl build-base pkgconf libx11-dev libxcb-dev libxkbcommon-dev libxkbcommon-x11-dev wayland-dev
+            apk add --no-cache binutils ca-certificates curl build-base pkgconf libx11-dev libxcb-dev libxkbcommon-dev wayland-dev
             export HOME=/tmp/rust-home
             mkdir -p "$HOME"
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
