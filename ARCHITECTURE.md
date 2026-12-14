@@ -14,9 +14,12 @@ flowchart LR
     Reader[PTY reader thread]
     Parser[vt100 screen parser]
     Callbacks[Terminal callbacks]
+    Graphics[Bounded Kitty PNG side channel]
     Renderer[Cell renderer]
     Font[swash/Skrifa font scaler and glyph cache]
-    Buffer[softbuffer framebuffer]
+    Frame[CPU cell and glyph framebuffer]
+    GPU[WGPU texture presentation]
+    Fallback[softbuffer software surface]
 
     User --> UI
     UI --> Input
@@ -26,11 +29,16 @@ flowchart LR
     PTY --> Reader
     Reader -->|event-loop user event| UI
     UI --> Parser
+    UI --> Graphics
     Parser --> Callbacks
     Parser --> Renderer
+    Graphics --> Renderer
     Font --> Renderer
-    Renderer --> Buffer
-    Buffer --> UI
+    Renderer --> Frame
+    Frame --> GPU
+    Frame --> Fallback
+    GPU --> UI
+    Fallback --> UI
 ```
 
 The PTY master is the boundary between the emulator and the child process. The shell sees a terminal device, not a pipe, so interactive programs can use normal terminal input, output, and resize behavior.
@@ -44,8 +52,9 @@ sequenceDiagram
     participant R as Reader thread
     participant E as winit event loop
     participant V as vt100 parser
-    participant G as Cell renderer
-    participant S as softbuffer surface
+    participant G as CPU cell and glyph renderer
+    participant W as WGPU presentation
+    participant S as softbuffer fallback
 
     P->>T: terminal bytes / ANSI sequences
     T->>R: read available bytes
@@ -53,8 +62,11 @@ sequenceDiagram
     E->>V: parse bytes into screen state
     V-->>E: title callback or updated screen
     E->>G: request redraw
-    G->>S: paint cells and cursor
-    S-->>E: present framebuffer
+    G->>G: paint cells, glyphs, images, and cursor
+    G->>W: upload RGBA frame when GPU available
+    W-->>E: present WGPU texture
+    G->>S: present frame if WGPU unavailable or disabled
+    S-->>E: present software surface
 ```
 
 Input travels in the opposite direction: window key or paste events are encoded as terminal bytes and written to the PTY master. A window resize updates the PTY size and resizes the parser grid. Scrollback and selection are frontend state layered on the parser's screen.
@@ -67,25 +79,27 @@ Input travels in the opposite direction: window key or paste events are encoded 
 | PTY/process | `portable-pty` | Create a native PTY, spawn the selected shell, read output off the UI thread, write user input, and propagate terminal dimensions |
 | Terminal state | `vt100` | Parse terminal output into a cell grid with colors, cursor, alternate screen, and scrollback |
 | Terminal callbacks | `TerminalCallbacks` | Capture OSC window-title changes for the window title |
-| Rendering | `swash`/`skrifa` + `softbuffer` | Rasterize text into a CPU framebuffer, cache glyph masks, draw cell colors/cursor/selection, and present pixels |
+| Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable CPU frame; present it through WGPU when available, with a software window-surface fallback |
+| Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG Kitty transfers, chunk assembly, a capped image cache, basic placements, and deletion |
 | Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
 | CLI | `clap` | Parse shell selection and command arguments |
 
-The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY parser, writer, child process control handle, and bounded output receiver. Reader threads send immutable byte chunks through a 64-item synchronous channel and a small winit wakeup event. At 16 KiB per read, each tab's queued PTY output is capped near 1 MiB; if the UI falls behind, that reader blocks and PTY backpressure slows its child. Child-watcher threads wait for each shell and update a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of screen grids.
+The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY parser and may own a second split-pane PTY. Each pane owns its writer, child process control handle, parser, image state, and bounded output receiver. Reader threads send immutable byte chunks through a 64-item synchronous channel and a small winit wakeup event. At 16 KiB per read, each pane's queued PTY output is capped near 1 MiB; if the UI falls behind, that reader blocks and PTY backpressure slows its child. Child-watcher threads wait for each shell and update a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of screen grids.
 
 ## Startup and runtime flow
 
 1. Parse `--shell` and trailing command arguments. If no shell is specified, use `$SHELL`; otherwise let `portable-pty` select the platform default program.
-2. Create a native window, softbuffer context/surface, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
+2. Create a native window, initialize WGPU presentation with a softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
-4. Parse PTY output for each tab on the event loop. Render the active tab and tab strip when the window requests a redraw.
-5. On resize, update every tab's PTY and parser dimensions. Closing a tab terminates only its child; closing the window terminates all remaining tabs.
+4. Parse PTY output and scan a bounded side channel for Kitty direct-PNG sequences. Render the active tab's one or two panes and tab strip when the window requests a redraw.
+5. On resize, update every tab and pane's PTY/parser dimensions. Closing a pane or tab terminates only its child processes; closing the window terminates all remaining processes.
 
-Keyboard shortcuts create/switch/close tabs and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed list of direct program/argument pairs in new tabs; it does not pass user-provided command strings through a shell. Appearance settings are read from and saved to a user TOML file. The palette currently covers formatting, Clippy, tests, `cargo audit`, and Git review commands.
+Keyboard shortcuts create/switch/close tabs, split a tab into two side-by-side PTYs, focus either pane, and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed list of direct program/argument pairs in new tabs; it does not pass user-provided command strings through a shell. Appearance settings are read from and saved to a user TOML file. The palette currently covers formatting, Clippy, tests, `cargo audit`, and Git review commands. `RUSMUX_RENDERER=software` forces the fallback; `RUSMUX_RENDERER=gpu` makes WGPU initialization mandatory.
 
 ## Failure handling
 
-- **Window or graphics setup:** startup returns an error with context if event-loop/window creation or softbuffer setup fails; framebuffer resize/map/present errors are reported and close the app.
+- **Window or graphics setup:** startup returns an error with context if window or surface setup fails. WGPU adapter/device setup falls back to softbuffer unless `RUSMUX_RENDERER=gpu` requires it. Frame allocation, resize, upload, and present errors are reported with context.
+- **Inline graphics:** APC collection is limited to 8 MiB; decoded PNG dimensions and allocation are limited, cached image pixels are capped at 4 MiB per pane, and placements at 128 per pane. Invalid/unsupported transfers are ignored. Kitty file and shared-memory transfer modes are never opened, avoiding terminal-sequence-controlled filesystem access.
 - **Font discovery:** `RUSMUX_FONT` is tried first, followed by known Linux/macOS monospace font paths. Font reads are capped at 64 MiB. If an explicit font cannot be read or parsed, startup fails with its path and error; if no fallback font parses, startup requests `RUSMUX_FONT`.
 - **PTY and process startup:** PTY open, reader/writer creation, shell spawn, and worker-thread spawn each return contextual startup errors.
 - **PTY I/O:** read failure ends the reader thread; write/flush failure is logged without panicking the UI thread.
@@ -118,10 +132,10 @@ The installer performs a user install and attempts to set Linux's `x-terminal-em
 
 ## Current design limits
 
-The renderer is a software framebuffer, not a GPU renderer. `vt100` supplies a useful screen parser but Rusmux does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, panes, or Kitty/Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
+The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU presents that frame when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. `vt100` supplies a useful screen parser but RusmuX does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, nested panes, or Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
 
 The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
 
 The app's font rasterizer was moved to `swash`/`skrifa`; `cargo audit` still reports `ttf-parser` as unmaintained through the Linux-only `winit -> sctk-adwaita -> ab_glyph` dependency chain. See [SECURITY.md](SECURITY.md) for the audited status and handling plan.
 
-Before adding tabs or image protocols, split `src/main.rs` into modules for `app`, `pty`, `terminal`, `input`, `render`, `config`, and `platform`. Keep the event loop as the only owner of mutable terminal state, and preserve the PTY byte-stream boundary so shell compatibility remains independent of the renderer. Performance work and proposed distinctive features are tracked in [ROADMAP.md](ROADMAP.md).
+Next, move the pane tree, terminal state, protocol/image cache, and renderer out of `src/main.rs` behind explicit module interfaces. Keep the event loop as the only owner of mutable terminal state, and preserve the PTY byte-stream boundary so shell compatibility remains independent of the renderer. Performance work and proposed distinctive features are tracked in [ROADMAP.md](ROADMAP.md).

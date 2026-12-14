@@ -1,6 +1,6 @@
 [package]
 name = "rusmux"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A graphical Rust terminal emulator for Linux and macOS"
@@ -9,8 +9,10 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false }
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+pixels = "0.17.2"
 portable-pty = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 swash = "0.2.10"

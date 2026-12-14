@@ -12,11 +12,11 @@ sudo apt install -y open-vm-tools open-vm-tools-desktop fuse
 sudo reboot
 ```
 
-Kali's VMware guide recommends the distro's `open-vm-tools` packages. Its current VMware guest guide also recommends disabling VMware's **Accelerated 3D graphics** if you encounter display issues. Rusmux currently uses a CPU framebuffer, so it does not need 3D acceleration.
+Kali's VMware guide recommends the distro's `open-vm-tools` packages. RusmuX tries WGPU frame presentation and falls back to a software window surface when an adapter is unavailable. If presentation glitches, compare both paths using the `RUSMUX_RENDERER` setting below.
 
 ## 2. Get the source into Kali
 
-After the GitHub repository exists, the simplest path is:
+To try the latest development features, build the current source branch (the published 1.0.0 binary does not yet include the 1.1.0 development work):
 
 ```sh
 git clone https://github.com/YOUR-USERNAME/Rusmux.git
@@ -51,11 +51,10 @@ Rust 1.88 or newer is required. The `rustup` command above is the official Rust 
 ## 4. Build and launch
 
 ```sh
-cargo test --locked
 cargo run --release
 ```
 
-The tests run without opening a window. `cargo run --release` should open Rusmux in a separate desktop window and start Kali's configured shell inside it. Run `rusmux --shell /bin/bash` to select Bash explicitly.
+`cargo run --release` should open RusmuX in a separate desktop window and start Kali's configured shell inside it. Run `RUSMUX_RENDERER=software cargo run --release` to force softbuffer, or `RUSMUX_RENDERER=gpu cargo run --release` to require WGPU and show an initialization error if it is unavailable. Run `rusmux --shell /bin/bash` to select Bash explicitly.
 
 ## 5. Exercise terminal behavior
 
@@ -67,10 +66,18 @@ printf '\033]2;Rusmux title test\007'
 seq 1 1000
 ```
 
+Use `Ctrl+Shift+D` to open a second shell beside the first, `Alt+Left` / `Alt+Right` to switch focus, and `Ctrl+Shift+W` to close the focused pane. Then try this Kitty direct-PNG sample:
+
+```sh
+printf '\033_Ga=T,f=100,q=1;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\033\\'
+```
+
+The first graphics milestone only handles direct PNG data and basic placements. `kitty +kitten icat` may still use unsupported feature queries or placement controls.
+
 - Confirm ANSI colors and bold text render.
 - Resize the window and check that the shell prompt and `stty size` follow the new grid.
 - Scroll up and down through the numbered output.
 - Drag to select text, then use Ctrl+C to copy and Ctrl+V to paste. Ctrl+C without a selection should send the normal interrupt byte to the shell.
 - Type `exit` to close the shell, then close the Rusmux window.
 
-If the window fails to open, confirm this is the desktop session and that `echo "$DISPLAY $WAYLAND_DISPLAY"` shows a display. If a graphics error persists in VMware, power off the VM and try with **Accelerated 3D graphics** disabled. Keep the VM snapshot available while testing; this app is early-stage and is not yet a replacement for Kali's bundled terminal.
+If the window fails to open, confirm this is the desktop session and that `echo "$DISPLAY $WAYLAND_DISPLAY"` shows a display. If WGPU presentation glitches in VMware, try the software backend, then power off the VM and compare VMware's **Accelerated 3D graphics** setting. Keep the VM snapshot available while testing; this app is not yet a replacement for Kali's bundled terminal.

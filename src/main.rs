@@ -28,13 +28,18 @@ use winit::{
 };
 
 mod actions;
+mod graphics;
+mod renderer;
 mod settings;
 
 const PAD_X: u32 = 18;
 const PAD_Y: u32 = 18;
 const TAB_BAR_HEIGHT: u32 = 32;
 const TAB_WIDTH: u32 = 160;
+const MAX_TERMINAL_TABS: usize = 32;
+const SPLIT_GUTTER: u32 = 2;
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FRAMEBUFFER_BYTES: usize = 256 * 1024 * 1024;
 const PTY_READ_BYTES: usize = 16 * 1024;
 const PTY_QUEUE_CHUNKS: usize = 64;
 
@@ -82,6 +87,7 @@ struct CachedGlyph {
 
 struct Terminal {
     parser: vt100::Parser<TerminalCallbacks>,
+    graphics: graphics::KittyGraphics,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     cols: u16,
@@ -95,13 +101,22 @@ struct TerminalTab {
     terminal: Terminal,
     output_rx: Receiver<Vec<u8>>,
     title: String,
+    right: Option<TerminalPane>,
+}
+
+struct TerminalPane {
+    terminal: Terminal,
+    output_rx: Receiver<Vec<u8>>,
+    title: String,
 }
 
 struct App {
     window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    renderer: renderer::Renderer,
+    framebuffer: Vec<u32>,
     tabs: Vec<TerminalTab>,
     active_tab: usize,
+    active_right_pane: bool,
     default_shell: Option<String>,
     proxy: EventLoopProxy<()>,
     font: FontFace,
@@ -168,10 +183,7 @@ fn main() -> Result<()> {
                 .with_inner_size(LogicalSize::new(1024.0, 700.0)),
         )?,
     );
-    let context = softbuffer::Context::new(window.clone())
-        .map_err(|e| anyhow::anyhow!("creating graphics context: {e}"))?;
-    let surface = softbuffer::Surface::new(&context, window.clone())
-        .map_err(|e| anyhow::anyhow!("creating window surface: {e}"))?;
+    let renderer = renderer::Renderer::new(window.clone(), window.inner_size())?;
     let settings_path = settings::config_path()?;
     let settings = settings::Settings::load(&settings_path).unwrap_or_else(|err| {
         eprintln!("rusmux: preferences ignored: {err:#}");
@@ -185,13 +197,16 @@ fn main() -> Result<()> {
     let clipboard = arboard::Clipboard::new().ok();
     let mut app = App {
         window,
-        surface,
+        renderer,
+        framebuffer: Vec::new(),
         tabs: vec![TerminalTab {
             terminal,
             output_rx,
             title: "Shell 1".into(),
+            right: None,
         }],
         active_tab: 0,
+        active_right_pane: false,
         default_shell: args.shell.clone(),
         proxy,
         font,
@@ -222,32 +237,30 @@ fn main() -> Result<()> {
                 let mut active_changed = false;
                 let mut any_changed = false;
                 for (index, tab) in app.tabs.iter_mut().enumerate() {
-                    let mut changed = false;
-                    for _ in 0..PTY_QUEUE_CHUNKS {
-                        match tab.output_rx.try_recv() {
-                            Ok(bytes) => {
-                                tab.terminal.parser.process(&bytes);
-                                changed = true;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if changed {
-                        any_changed = true;
-                        let title = tab
-                            .terminal
-                            .parser
-                            .callbacks()
-                            .title
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let title = sanitize_window_title(&title);
+                    let main_changed = drain_pane_output(&mut tab.terminal, &tab.output_rx);
+                    if main_changed {
+                        let title = terminal_title(&tab.terminal);
                         if !title.is_empty() {
                             tab.title = title;
                         }
-                        active_changed |= index == app.active_tab;
                     }
+                    let right_changed = tab.right.as_mut().is_some_and(|pane| {
+                        let changed = drain_pane_output(&mut pane.terminal, &pane.output_rx);
+                        if changed {
+                            let title = terminal_title(&pane.terminal);
+                            if !title.is_empty() {
+                                pane.title = title;
+                            }
+                        }
+                        changed
+                    });
+                    any_changed |= main_changed || right_changed;
+                    active_changed |= index == app.active_tab
+                        && if app.active_right_pane {
+                            right_changed
+                        } else {
+                            main_changed
+                        };
                 }
                 if active_changed {
                     app.update_window_title();
@@ -262,6 +275,14 @@ fn main() -> Result<()> {
                         for tab in &mut app.tabs {
                             *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
                             let _ = tab.terminal.child_killer.kill();
+                            if let Some(right) = tab.right.as_mut() {
+                                *right
+                                    .terminal
+                                    .alive
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = false;
+                                let _ = right.terminal.child_killer.kill();
+                            }
                         }
                         target.exit();
                     }
@@ -285,7 +306,7 @@ fn main() -> Result<()> {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
                             winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as i32,
                         };
-                        let terminal = &mut app.tabs[app.active_tab].terminal;
+                        let terminal = app.active_terminal_mut();
                         terminal.scroll = (terminal.scroll + amount)
                             .clamp(0, terminal.parser.screen().scrollback_len() as i32);
                         terminal
@@ -296,6 +317,12 @@ fn main() -> Result<()> {
                     }
                     WindowEvent::CursorMoved { position, .. } => {
                         app.cursor_position = (position.x, position.y);
+                        if app.tabs[app.active_tab].right.is_some() {
+                            let pane_width =
+                                app.window.inner_size().width.saturating_sub(SPLIT_GUTTER) / 2;
+                            app.active_right_pane =
+                                position.x >= f64::from(pane_width.saturating_add(SPLIT_GUTTER));
+                        }
                         app.mouse_cell = app.pixel_to_cell(position.x, position.y);
                         if app.selecting {
                             app.selection_end = Some(app.mouse_cell);
@@ -425,6 +452,7 @@ fn spawn_shell(
     Ok((
         Terminal {
             parser,
+            graphics: graphics::KittyGraphics::default(),
             writer,
             master: pair.master,
             cols,
@@ -460,23 +488,89 @@ fn read_pty(
     }
 }
 
+fn drain_pane_output(terminal: &mut Terminal, output_rx: &Receiver<Vec<u8>>) -> bool {
+    let mut changed = false;
+    for _ in 0..PTY_QUEUE_CHUNKS {
+        match output_rx.try_recv() {
+            Ok(bytes) => {
+                terminal.parser.process(&bytes);
+                let (row, col) = terminal.parser.screen().cursor_position();
+                terminal.graphics.feed(&bytes, col, row);
+                changed = true;
+            }
+            Err(_) => break,
+        }
+    }
+    changed
+}
+
+fn terminal_title(terminal: &Terminal) -> String {
+    sanitize_window_title(
+        &terminal
+            .parser
+            .callbacks()
+            .title
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
+fn resize_terminal(terminal: &mut Terminal, cols: u16, rows: u16, pixels: PhysicalSize<u32>) {
+    let (Some(cols), Some(rows)) = (NonZeroU16::new(cols), NonZeroU16::new(rows)) else {
+        return;
+    };
+    let pty_size = PtySize {
+        rows: rows.get(),
+        cols: cols.get(),
+        pixel_width: pixels.width.min(u16::MAX as u32) as u16,
+        pixel_height: pixels.height.min(u16::MAX as u32) as u16,
+    };
+    if let Err(err) = terminal.master.resize(pty_size) {
+        eprintln!("rusmux: resize failed: {err}");
+        return;
+    }
+    terminal.parser.set_size(rows, cols);
+    terminal.cols = cols.get();
+    terminal.rows = rows.get();
+}
+
 impl App {
     fn active_terminal(&self) -> &Terminal {
-        &self.tabs[self.active_tab].terminal
+        let tab = &self.tabs[self.active_tab];
+        if self.active_right_pane
+            && let Some(right) = &tab.right
+        {
+            &right.terminal
+        } else {
+            &tab.terminal
+        }
     }
 
     fn active_terminal_mut(&mut self) -> &mut Terminal {
-        &mut self.tabs[self.active_tab].terminal
+        let tab = &mut self.tabs[self.active_tab];
+        if self.active_right_pane
+            && let Some(right) = &mut tab.right
+        {
+            &mut right.terminal
+        } else {
+            &mut tab.terminal
+        }
     }
 
     fn update_window_title(&self) {
-        self.window
-            .set_title(&format!("{} — Rusmux", self.tabs[self.active_tab].title));
+        let tab = &self.tabs[self.active_tab];
+        let title = if self.active_right_pane {
+            tab.right.as_ref().map_or(&tab.title, |pane| &pane.title)
+        } else {
+            &tab.title
+        };
+        self.window.set_title(&format!("{title} — Rusmux"));
     }
 
     fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active_tab = index;
+            self.active_right_pane = false;
             self.selection_start = None;
             self.selection_end = None;
             self.selecting = false;
@@ -491,6 +585,9 @@ impl App {
     }
 
     fn open_tab(&mut self, program: Option<String>, args: Vec<String>) -> Result<()> {
+        if self.tabs.len() >= MAX_TERMINAL_TABS {
+            bail!("this window already has the maximum of {MAX_TERMINAL_TABS} tabs");
+        }
         let size = self.window.inner_size();
         let (cols, rows) = grid_size(size, self.metric);
         let command = Args {
@@ -510,22 +607,59 @@ impl App {
             terminal,
             output_rx,
             title: format!("Shell {}", self.tabs.len() + 1),
+            right: None,
         });
         self.activate_tab(self.tabs.len() - 1);
         Ok(())
     }
 
     fn close_active_tab(&mut self) {
+        if self.tabs[self.active_tab].right.is_some() {
+            let tab = &mut self.tabs[self.active_tab];
+            let mut pane = tab.right.take().expect("split pane was checked above");
+            if !self.active_right_pane {
+                std::mem::swap(&mut tab.terminal, &mut pane.terminal);
+                std::mem::swap(&mut tab.output_rx, &mut pane.output_rx);
+                std::mem::swap(&mut tab.title, &mut pane.title);
+            }
+            *pane
+                .terminal
+                .alive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = pane.terminal.child_killer.kill();
+            self.active_right_pane = false;
+            let size = self.window.inner_size();
+            self.resize(size);
+            self.window.request_redraw();
+            return;
+        }
         if self.tabs.len() == 1 {
             let tab = &mut self.tabs[self.active_tab];
             *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
             let _ = tab.terminal.child_killer.kill();
+            if let Some(right) = tab.right.as_mut() {
+                *right
+                    .terminal
+                    .alive
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
+                let _ = right.terminal.child_killer.kill();
+            }
             self.should_exit = true;
             return;
         }
         let mut tab = self.tabs.remove(self.active_tab);
         *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = tab.terminal.child_killer.kill();
+        if let Some(mut right) = tab.right.take() {
+            *right
+                .terminal
+                .alive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = right.terminal.child_killer.kill();
+        }
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         self.activate_tab(self.active_tab);
     }
@@ -535,6 +669,51 @@ impl App {
             .spawn()
             .context("starting a new Rusmux window")?;
         Ok(())
+    }
+
+    fn split_active_tab(&mut self) -> Result<()> {
+        let tab = &self.tabs[self.active_tab];
+        if tab.right.is_some() {
+            bail!("this first split layout supports two panes per tab");
+        }
+        let size = self.window.inner_size();
+        let pane_width = size.width.saturating_sub(SPLIT_GUTTER) / 2;
+        let (cols, rows) = grid_size(PhysicalSize::new(pane_width, size.height), self.metric);
+        let command = Args {
+            shell: self.default_shell.clone(),
+            command_args: Vec::new(),
+        };
+        let (terminal, output_rx) = spawn_shell(
+            &command,
+            self.proxy.clone(),
+            cols,
+            rows,
+            self.settings.scrollback,
+        )?;
+        let tab = &mut self.tabs[self.active_tab];
+        tab.right = Some(TerminalPane {
+            terminal,
+            output_rx,
+            title: "Split shell".into(),
+        });
+        self.active_right_pane = true;
+        self.selection_start = None;
+        self.selection_end = None;
+        self.selecting = false;
+        self.resize(size);
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn focus_other_pane(&mut self) {
+        if self.tabs[self.active_tab].right.is_some() {
+            self.active_right_pane = !self.active_right_pane;
+            self.selection_start = None;
+            self.selection_end = None;
+            self.selecting = false;
+            self.update_window_title();
+            self.window.request_redraw();
+        }
     }
 
     fn save_settings(&self) {
@@ -664,7 +843,12 @@ impl App {
     }
 
     fn pixel_to_cell(&self, x: f64, y: f64) -> (u16, u16) {
-        let col = ((x.max(0.0) as u32).saturating_sub(PAD_X) / self.metric.width.max(1))
+        let pane_x = if self.active_right_pane {
+            self.window.inner_size().width.saturating_sub(SPLIT_GUTTER) / 2 + SPLIT_GUTTER
+        } else {
+            0
+        };
+        let col = ((x.max(0.0) as u32).saturating_sub(pane_x + PAD_X) / self.metric.width.max(1))
             .min(u32::from(self.active_terminal().cols - 1));
         let row = ((y.max(0.0) as u32).saturating_sub(PAD_Y + TAB_BAR_HEIGHT)
             / self.metric.height.max(1))
@@ -727,6 +911,15 @@ impl App {
         }
         if command_mod
             && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("d"))
+        {
+            if let Err(err) = self.split_active_tab() {
+                eprintln!("rusmux: could not split tab: {err:#}");
+            }
+            return;
+        }
+        if command_mod
+            && shift
             && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("w"))
         {
             self.close_active_tab();
@@ -744,6 +937,15 @@ impl App {
         if command_mod && matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
             let delta = if shift { self.tabs.len() - 1 } else { 1 };
             self.activate_tab((self.active_tab + delta) % self.tabs.len());
+            return;
+        }
+        if self.modifiers.alt_key()
+            && matches!(
+                event.logical_key,
+                Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+            )
+        {
+            self.focus_other_pane();
             return;
         }
         if (ctrl || super_key)
@@ -827,30 +1029,17 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let (cols, rows) = grid_size(size, self.metric);
-        if cols == self.active_terminal().cols && rows == self.active_terminal().rows {
-            return;
-        }
-        let pty_size = PtySize {
-            rows,
-            cols,
-            pixel_width: size.width.min(u16::MAX as u32) as u16,
-            pixel_height: size.height.min(u16::MAX as u32) as u16,
-        };
-        let Some(rows) = NonZeroU16::new(rows) else {
-            return;
-        };
-        let Some(cols) = NonZeroU16::new(cols) else {
-            return;
-        };
         for tab in &mut self.tabs {
-            if let Err(e) = tab.terminal.master.resize(pty_size) {
-                eprintln!("rusmux: resize failed: {e}");
-                continue;
+            if let Some(right) = tab.right.as_mut() {
+                let pane_width = size.width.saturating_sub(SPLIT_GUTTER) / 2;
+                let pane_size = PhysicalSize::new(pane_width, size.height);
+                let (cols, rows) = grid_size(pane_size, self.metric);
+                resize_terminal(&mut tab.terminal, cols, rows, pane_size);
+                resize_terminal(&mut right.terminal, cols, rows, pane_size);
+            } else {
+                let (cols, rows) = grid_size(size, self.metric);
+                resize_terminal(&mut tab.terminal, cols, rows, size);
             }
-            tab.terminal.parser.set_size(rows, cols);
-            tab.terminal.cols = cols.get();
-            tab.terminal.rows = rows.get();
         }
         self.window.request_redraw();
     }
@@ -860,26 +1049,23 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        self.surface
-            .resize(
-                size.width
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid framebuffer width"))?,
-                size.height
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid framebuffer height"))?,
-            )
-            .map_err(|e| anyhow::anyhow!("resizing framebuffer: {e}"))?;
+        let pixel_count = (size.width as usize)
+            .checked_mul(size.height as usize)
+            .context("window framebuffer dimensions overflow")?;
+        let frame_bytes = pixel_count
+            .checked_mul(std::mem::size_of::<u32>())
+            .context("window framebuffer byte size overflow")?;
+        if frame_bytes > MAX_FRAMEBUFFER_BYTES {
+            bail!("window framebuffer exceeds the 256 MiB safety limit");
+        }
         let visible_start = self.first_visible_tab(size.width);
         let visible_count = (size.width.saturating_sub(36) / TAB_WIDTH).max(1) as usize;
-        let mut buffer = self
-            .surface
-            .buffer_mut()
-            .map_err(|e| anyhow::anyhow!("mapping framebuffer: {e}"))?;
+        self.framebuffer.resize(pixel_count, 0);
+        let buffer = &mut self.framebuffer;
         let (background, foreground, accent) = self.settings.colors();
         buffer.fill(background);
         fill_rect(
-            &mut buffer,
+            buffer,
             size.width,
             size.height,
             0,
@@ -902,7 +1088,7 @@ impl App {
                 0x0018_1A24
             };
             fill_rect(
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 x,
@@ -915,7 +1101,7 @@ impl App {
                 &self.font,
                 &mut self.scale_context,
                 &mut self.glyph_cache,
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 x + 12,
@@ -931,7 +1117,7 @@ impl App {
             );
             if index == self.active_tab {
                 fill_rect(
-                    &mut buffer,
+                    buffer,
                     size.width,
                     size.height,
                     x,
@@ -946,7 +1132,7 @@ impl App {
             &self.font,
             &mut self.scale_context,
             &mut self.glyph_cache,
-            &mut buffer,
+            buffer,
             size.width,
             size.height,
             size.width.saturating_sub(26),
@@ -956,94 +1142,65 @@ impl App {
             f32::from(self.settings.font_size),
             foreground,
         );
-        let terminal = &self.tabs[self.active_tab].terminal;
-        let screen = terminal.parser.screen();
-        for row in 0..terminal.rows {
-            for col in 0..terminal.cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let x = PAD_X + u32::from(col) * self.metric.width;
-                let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(row) * self.metric.height;
-                let (mut fg, mut bg) = cell_colors_with_defaults(
-                    cell.fgcolor(),
-                    cell.bgcolor(),
-                    foreground,
-                    background,
-                );
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if let (Some(start), Some(end)) = (self.selection_start, self.selection_end) {
-                    let (a, b) = if start <= end {
-                        (start, end)
-                    } else {
-                        (end, start)
-                    };
-                    if (row, col) >= a && (row, col) <= b {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                }
-                fill_rect(
-                    &mut buffer,
-                    size.width,
-                    size.height,
-                    x,
-                    y,
-                    self.metric.width,
-                    self.metric.height,
-                    bg,
-                );
-                for ch in cell.contents().chars() {
-                    if ch.is_control() {
-                        continue;
-                    }
-                    draw_char(
-                        &self.font,
-                        &mut self.scale_context,
-                        &mut self.glyph_cache,
-                        &mut buffer,
-                        size.width,
-                        size.height,
-                        ch,
-                        x,
-                        y,
-                        self.metric,
-                        fg,
-                        cell.bold(),
-                        f32::from(self.settings.font_size),
-                    );
-                }
-                if cell.underline() {
-                    fill_rect(
-                        &mut buffer,
-                        size.width,
-                        size.height,
-                        x,
-                        y + self.metric.baseline + 1,
-                        self.metric.width,
-                        1,
-                        fg,
-                    );
-                }
-            }
-        }
-        let (cursor_row, cursor_col) = screen.cursor_position();
-        if !screen.hide_cursor() && terminal.scroll == 0 {
-            let x = PAD_X + u32::from(cursor_col) * self.metric.width;
-            let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(cursor_row) * self.metric.height;
+        let tab = &self.tabs[self.active_tab];
+        let (left_origin, pane_width) = if tab.right.is_some() {
+            (0, size.width.saturating_sub(SPLIT_GUTTER) / 2)
+        } else {
+            (0, size.width)
+        };
+        draw_terminal_pane(
+            buffer,
+            size,
+            &self.font,
+            &mut self.scale_context,
+            &mut self.glyph_cache,
+            &tab.terminal,
+            tab.terminal.graphics.placements(),
+            left_origin,
+            pane_width,
+            self.metric,
+            foreground,
+            background,
+            accent,
+            if self.active_right_pane {
+                None
+            } else {
+                self.selection_start.zip(self.selection_end)
+            },
+            f32::from(self.settings.font_size),
+        );
+        if let Some(right) = &tab.right {
+            let right_origin = pane_width + SPLIT_GUTTER;
             fill_rect(
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
-                x,
-                y + self.metric.height - 2,
-                self.metric.width,
-                2,
+                pane_width,
+                TAB_BAR_HEIGHT,
+                SPLIT_GUTTER,
+                size.height.saturating_sub(TAB_BAR_HEIGHT),
                 accent,
+            );
+            draw_terminal_pane(
+                buffer,
+                size,
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                &right.terminal,
+                right.terminal.graphics.placements(),
+                right_origin,
+                pane_width,
+                self.metric,
+                foreground,
+                background,
+                accent,
+                if self.active_right_pane {
+                    self.selection_start.zip(self.selection_end)
+                } else {
+                    None
+                },
+                f32::from(self.settings.font_size),
             );
         }
         if self.settings_open {
@@ -1051,7 +1208,7 @@ impl App {
             let panel_y = size.height / 6;
             let panel_w = size.width.saturating_sub(panel_x * 2);
             fill_rect(
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 panel_x,
@@ -1064,7 +1221,7 @@ impl App {
                 &self.font,
                 &mut self.scale_context,
                 &mut self.glyph_cache,
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 panel_x + 20,
@@ -1102,7 +1259,7 @@ impl App {
                 let y = panel_y + 54 + index as u32 * 30;
                 if index == self.settings_selection {
                     fill_rect(
-                        &mut buffer,
+                        buffer,
                         size.width,
                         size.height,
                         panel_x + 10,
@@ -1116,7 +1273,7 @@ impl App {
                     &self.font,
                     &mut self.scale_context,
                     &mut self.glyph_cache,
-                    &mut buffer,
+                    buffer,
                     size.width,
                     size.height,
                     panel_x + 20,
@@ -1135,7 +1292,7 @@ impl App {
                 &self.font,
                 &mut self.scale_context,
                 &mut self.glyph_cache,
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 panel_x + 20,
@@ -1151,7 +1308,7 @@ impl App {
             let panel_w = size.width.saturating_sub(panel_x * 2);
             let panel_h = 86 + actions::QUICK_ACTIONS.len() as u32 * 44;
             fill_rect(
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 panel_x,
@@ -1164,7 +1321,7 @@ impl App {
                 &self.font,
                 &mut self.scale_context,
                 &mut self.glyph_cache,
-                &mut buffer,
+                buffer,
                 size.width,
                 size.height,
                 panel_x + 18,
@@ -1178,7 +1335,7 @@ impl App {
                 let y = panel_y + 48 + index as u32 * 44;
                 if index == self.palette_selection {
                     fill_rect(
-                        &mut buffer,
+                        buffer,
                         size.width,
                         size.height,
                         panel_x + 8,
@@ -1192,7 +1349,7 @@ impl App {
                     &self.font,
                     &mut self.scale_context,
                     &mut self.glyph_cache,
-                    &mut buffer,
+                    buffer,
                     size.width,
                     size.height,
                     panel_x + 18,
@@ -1206,7 +1363,7 @@ impl App {
                     &self.font,
                     &mut self.scale_context,
                     &mut self.glyph_cache,
-                    &mut buffer,
+                    buffer,
                     size.width,
                     size.height,
                     panel_x + 18,
@@ -1218,10 +1375,186 @@ impl App {
                 );
             }
         }
-        buffer
-            .present()
-            .map_err(|e| anyhow::anyhow!("presenting framebuffer: {e}"))?;
+        self.renderer.present(buffer, size.width, size.height)?;
         Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_terminal_pane(
+    buffer: &mut [u32],
+    size: PhysicalSize<u32>,
+    font: &FontFace,
+    scale_context: &mut ScaleContext,
+    glyph_cache: &mut HashMap<(char, bool), CachedGlyph>,
+    terminal: &Terminal,
+    images: &[graphics::ImagePlacement],
+    pane_origin_x: u32,
+    pane_width: u32,
+    metric: CellMetric,
+    foreground: u32,
+    background: u32,
+    accent: u32,
+    selection: Option<((u16, u16), (u16, u16))>,
+    font_size: f32,
+) {
+    let screen = terminal.parser.screen();
+    for row in 0..terminal.rows {
+        for col in 0..terminal.cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let x = pane_origin_x + PAD_X + u32::from(col) * metric.width;
+            if x >= pane_origin_x.saturating_add(pane_width) {
+                continue;
+            }
+            let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(row) * metric.height;
+            let (mut fg, mut bg) =
+                cell_colors_with_defaults(cell.fgcolor(), cell.bgcolor(), foreground, background);
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if let Some((start, end)) = selection {
+                let (a, b) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                if (row, col) >= a && (row, col) <= b {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+            }
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                x,
+                y,
+                metric.width,
+                metric.height,
+                bg,
+            );
+            for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                draw_char(
+                    font,
+                    scale_context,
+                    glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    ch,
+                    x,
+                    y,
+                    metric,
+                    fg,
+                    cell.bold(),
+                    font_size,
+                );
+            }
+            if cell.underline() {
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    y + metric.baseline + 1,
+                    metric.width,
+                    1,
+                    fg,
+                );
+            }
+        }
+    }
+    if terminal.scroll == 0 {
+        for image in images {
+            draw_kitty_image(
+                buffer,
+                size,
+                image,
+                pane_origin_x + PAD_X,
+                PAD_Y + TAB_BAR_HEIGHT,
+                pane_width.saturating_sub(PAD_X * 2),
+                metric,
+            );
+        }
+    }
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    if !screen.hide_cursor() && terminal.scroll == 0 {
+        let x = pane_origin_x + PAD_X + u32::from(cursor_col) * metric.width;
+        let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(cursor_row) * metric.height;
+        fill_rect(
+            buffer,
+            size.width,
+            size.height,
+            x,
+            y + metric.height - 2,
+            metric.width,
+            2,
+            accent,
+        );
+    }
+}
+
+fn draw_kitty_image(
+    buffer: &mut [u32],
+    size: PhysicalSize<u32>,
+    placement: &graphics::ImagePlacement,
+    origin_x: u32,
+    origin_y: u32,
+    pane_width: u32,
+    metric: CellMetric,
+) {
+    let image = &placement.image;
+    if image.width == 0 || image.height == 0 {
+        return;
+    }
+    let requested_width = placement.columns.map(|cols| u32::from(cols) * metric.width);
+    let requested_height = placement.rows.map(|rows| u32::from(rows) * metric.height);
+    let (draw_width, draw_height) = match (requested_width, requested_height) {
+        (Some(width), Some(height)) => {
+            let scale = (width as f64 / f64::from(image.width))
+                .min(height as f64 / f64::from(image.height));
+            (
+                (f64::from(image.width) * scale).round() as u32,
+                (f64::from(image.height) * scale).round() as u32,
+            )
+        }
+        (Some(width), None) => (
+            width,
+            (f64::from(image.height) * f64::from(width) / f64::from(image.width)).round() as u32,
+        ),
+        (None, Some(height)) => (
+            (f64::from(image.width) * f64::from(height) / f64::from(image.height)).round() as u32,
+            height,
+        ),
+        (None, None) => (image.width, image.height),
+    };
+    if draw_width == 0 || draw_height == 0 || draw_width > 16_384 || draw_height > 16_384 {
+        return;
+    }
+    let x0 = origin_x + u32::from(placement.col) * metric.width;
+    let y0 = origin_y + u32::from(placement.row) * metric.height;
+    let clip_width = pane_width.min(size.width.saturating_sub(x0));
+    let clip_height = size.height.saturating_sub(y0);
+    for dy in 0..draw_height.min(clip_height) {
+        let source_y = (u64::from(dy) * u64::from(image.height) / u64::from(draw_height)) as u32;
+        for dx in 0..draw_width.min(clip_width) {
+            let source_x = (u64::from(dx) * u64::from(image.width) / u64::from(draw_width)) as u32;
+            let source = ((source_y * image.width + source_x) * 4) as usize;
+            let color = (u32::from(image.rgba[source]) << 16)
+                | (u32::from(image.rgba[source + 1]) << 8)
+                | u32::from(image.rgba[source + 2]);
+            let destination = ((y0 + dy) * size.width + x0 + dx) as usize;
+            blend_pixel(
+                buffer,
+                destination,
+                color,
+                u32::from(image.rgba[source + 3]),
+            );
+        }
     }
 }
 
