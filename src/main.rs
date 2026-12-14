@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     num::NonZeroU16,
     path::PathBuf,
+    process::Command,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
@@ -26,18 +27,19 @@ use winit::{
     window::{Icon, Window},
 };
 
-const BG: u32 = 0x0010_1118;
-const FG: u32 = 0x00D9_DCE5;
+mod actions;
+mod settings;
+
 const PAD_X: u32 = 18;
 const PAD_Y: u32 = 18;
-const FONT_SIZE: f32 = 15.0;
-const SCROLLBACK: usize = 10_000;
+const TAB_BAR_HEIGHT: u32 = 32;
+const TAB_WIDTH: u32 = 160;
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 const PTY_READ_BYTES: usize = 16 * 1024;
 const PTY_QUEUE_CHUNKS: usize = 64;
 
-#[derive(ClapParser, Debug)]
-#[command(version, about = "A fast, graphical terminal emulator")]
+#[derive(ClapParser, Debug, Default)]
+#[command(version, about = "A graphical terminal emulator")]
 struct Args {
     /// Shell or program to run (defaults to $SHELL, then a platform shell)
     #[arg(long)]
@@ -89,10 +91,19 @@ struct Terminal {
     child_killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
+struct TerminalTab {
+    terminal: Terminal,
+    output_rx: Receiver<Vec<u8>>,
+    title: String,
+}
+
 struct App {
     window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    terminal: Terminal,
+    tabs: Vec<TerminalTab>,
+    active_tab: usize,
+    default_shell: Option<String>,
+    proxy: EventLoopProxy<()>,
     font: FontFace,
     scale_context: ScaleContext,
     glyph_cache: HashMap<(char, bool), CachedGlyph>,
@@ -103,8 +114,14 @@ struct App {
     mouse_cell: (u16, u16),
     selecting: bool,
     clipboard: Option<arboard::Clipboard>,
-    title: String,
-    output_rx: Receiver<Vec<u8>>,
+    cursor_position: (f64, f64),
+    should_exit: bool,
+    settings: settings::Settings,
+    settings_path: PathBuf,
+    settings_open: bool,
+    settings_selection: usize,
+    palette_open: bool,
+    palette_selection: usize,
 }
 
 #[derive(Default)]
@@ -155,16 +172,28 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("creating graphics context: {e}"))?;
     let surface = softbuffer::Surface::new(&context, window.clone())
         .map_err(|e| anyhow::anyhow!("creating window surface: {e}"))?;
+    let settings_path = settings::config_path()?;
+    let settings = settings::Settings::load(&settings_path).unwrap_or_else(|err| {
+        eprintln!("rusmux: preferences ignored: {err:#}");
+        settings::Settings::default()
+    });
     let font = load_font()?;
-    let metric = measure_cell(&font);
+    let metric = measure_cell(&font, f32::from(settings.font_size));
     let size = window.inner_size();
     let (cols, rows) = grid_size(size, metric);
-    let (terminal, output_rx) = spawn_shell(&args, proxy, cols, rows)?;
+    let (terminal, output_rx) = spawn_shell(&args, proxy.clone(), cols, rows, settings.scrollback)?;
     let clipboard = arboard::Clipboard::new().ok();
     let mut app = App {
         window,
         surface,
-        terminal,
+        tabs: vec![TerminalTab {
+            terminal,
+            output_rx,
+            title: "Shell 1".into(),
+        }],
+        active_tab: 0,
+        default_shell: args.shell.clone(),
+        proxy,
         font,
         scale_context: ScaleContext::new(),
         glyph_cache: HashMap::new(),
@@ -175,47 +204,65 @@ fn main() -> Result<()> {
         mouse_cell: (0, 0),
         selecting: false,
         clipboard,
-        title: "Rusmux".into(),
-        output_rx,
+        cursor_position: (0.0, 0.0),
+        should_exit: false,
+        settings,
+        settings_path,
+        settings_open: false,
+        settings_selection: 0,
+        palette_open: false,
+        palette_selection: 0,
     };
+    app.update_window_title();
 
     event_loop.run(move |event, target| {
         target.set_control_flow(ControlFlow::Wait);
         match event {
             Event::UserEvent(()) => {
-                let mut changed = false;
-                for _ in 0..PTY_QUEUE_CHUNKS {
-                    match app.output_rx.try_recv() {
-                        Ok(bytes) => {
-                            app.terminal.parser.process(&bytes);
-                            changed = true;
+                let mut active_changed = false;
+                let mut any_changed = false;
+                for (index, tab) in app.tabs.iter_mut().enumerate() {
+                    let mut changed = false;
+                    for _ in 0..PTY_QUEUE_CHUNKS {
+                        match tab.output_rx.try_recv() {
+                            Ok(bytes) => {
+                                tab.terminal.parser.process(&bytes);
+                                changed = true;
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
+                    }
+                    if changed {
+                        any_changed = true;
+                        let title = tab
+                            .terminal
+                            .parser
+                            .callbacks()
+                            .title
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let title = sanitize_window_title(&title);
+                        if !title.is_empty() {
+                            tab.title = title;
+                        }
+                        active_changed |= index == app.active_tab;
                     }
                 }
-                if !changed {
-                    return;
+                if active_changed {
+                    app.update_window_title();
                 }
-                let title = app
-                    .terminal
-                    .parser
-                    .callbacks()
-                    .title
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let title = sanitize_window_title(&title);
-                if !title.is_empty() && title != app.title {
-                    app.title = title;
-                    app.window.set_title(&format!("{} — Rusmux", app.title));
+                if any_changed {
+                    app.window.request_redraw();
                 }
-                app.window.request_redraw();
             }
             Event::WindowEvent { window_id, event } if window_id == app.window.id() => {
                 match event {
                     WindowEvent::CloseRequested => {
-                        *app.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
-                        let _ = app.terminal.child_killer.kill();
+                        for tab in &mut app.tabs {
+                            *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                            let _ = tab.terminal.child_killer.kill();
+                        }
                         target.exit();
                     }
                     WindowEvent::Resized(size) => app.resize(size),
@@ -227,21 +274,28 @@ fn main() -> Result<()> {
                     }
                     WindowEvent::ModifiersChanged(mods) => app.modifiers = mods.state(),
                     WindowEvent::Ime(Ime::Commit(text)) => app.write_input(text.as_bytes()),
-                    WindowEvent::KeyboardInput { event, .. } => app.key_input(event),
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        app.key_input(event);
+                        if app.should_exit {
+                            target.exit();
+                        }
+                    }
                     WindowEvent::MouseWheel { delta, .. } => {
                         let amount = match delta {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
                             winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as i32,
                         };
-                        app.terminal.scroll = (app.terminal.scroll + amount)
-                            .clamp(0, app.terminal.parser.screen().scrollback_len() as i32);
-                        app.terminal
+                        let terminal = &mut app.tabs[app.active_tab].terminal;
+                        terminal.scroll = (terminal.scroll + amount)
+                            .clamp(0, terminal.parser.screen().scrollback_len() as i32);
+                        terminal
                             .parser
                             .screen_mut()
-                            .set_scrollback(app.terminal.scroll as usize);
+                            .set_scrollback(terminal.scroll as usize);
                         app.window.request_redraw();
                     }
                     WindowEvent::CursorMoved { position, .. } => {
+                        app.cursor_position = (position.x, position.y);
                         app.mouse_cell = app.pixel_to_cell(position.x, position.y);
                         if app.selecting {
                             app.selection_end = Some(app.mouse_cell);
@@ -255,6 +309,25 @@ fn main() -> Result<()> {
                     } => {
                         match state {
                             ElementState::Pressed => {
+                                if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT) {
+                                    if app.cursor_position.0
+                                        >= f64::from(
+                                            app.window.inner_size().width.saturating_sub(36),
+                                        )
+                                    {
+                                        if let Err(err) = app.open_tab(None, Vec::new()) {
+                                            eprintln!("rusmux: could not open tab: {err:#}");
+                                        }
+                                    } else {
+                                        let width = app.window.inner_size().width;
+                                        let index = app.first_visible_tab(width)
+                                            + (app.cursor_position.0 as u32 / TAB_WIDTH) as usize;
+                                        let index = index.min(app.tabs.len() - 1);
+                                        app.activate_tab(index);
+                                    }
+                                    app.window.request_redraw();
+                                    return;
+                                }
                                 app.selecting = true;
                                 app.selection_start = Some(app.mouse_cell);
                                 app.selection_end = Some(app.mouse_cell);
@@ -288,6 +361,7 @@ fn spawn_shell(
     proxy: EventLoopProxy<()>,
     cols: u16,
     rows: u16,
+    scrollback: usize,
 ) -> Result<(Terminal, Receiver<Vec<u8>>)> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -345,7 +419,7 @@ fn spawn_shell(
     let parser = vt100::Parser::new_with_callbacks(
         NonZeroU16::new(rows).context("zero terminal rows")?,
         NonZeroU16::new(cols).context("zero terminal columns")?,
-        SCROLLBACK,
+        scrollback,
         TerminalCallbacks::default(),
     );
     Ok((
@@ -387,25 +461,229 @@ fn read_pty(
 }
 
 impl App {
+    fn active_terminal(&self) -> &Terminal {
+        &self.tabs[self.active_tab].terminal
+    }
+
+    fn active_terminal_mut(&mut self) -> &mut Terminal {
+        &mut self.tabs[self.active_tab].terminal
+    }
+
+    fn update_window_title(&self) {
+        self.window
+            .set_title(&format!("{} — Rusmux", self.tabs[self.active_tab].title));
+    }
+
+    fn activate_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active_tab = index;
+            self.selection_start = None;
+            self.selection_end = None;
+            self.selecting = false;
+            self.update_window_title();
+            self.window.request_redraw();
+        }
+    }
+
+    fn first_visible_tab(&self, width: u32) -> usize {
+        let capacity = (width.saturating_sub(36) / TAB_WIDTH).max(1) as usize;
+        self.active_tab.saturating_add(1).saturating_sub(capacity)
+    }
+
+    fn open_tab(&mut self, program: Option<String>, args: Vec<String>) -> Result<()> {
+        let size = self.window.inner_size();
+        let (cols, rows) = grid_size(size, self.metric);
+        let command = Args {
+            shell: program
+                .map(resolve_program)
+                .or_else(|| self.default_shell.clone()),
+            command_args: args,
+        };
+        let (terminal, output_rx) = spawn_shell(
+            &command,
+            self.proxy.clone(),
+            cols,
+            rows,
+            self.settings.scrollback,
+        )?;
+        self.tabs.push(TerminalTab {
+            terminal,
+            output_rx,
+            title: format!("Shell {}", self.tabs.len() + 1),
+        });
+        self.activate_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn close_active_tab(&mut self) {
+        if self.tabs.len() == 1 {
+            let tab = &mut self.tabs[self.active_tab];
+            *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = tab.terminal.child_killer.kill();
+            self.should_exit = true;
+            return;
+        }
+        let mut tab = self.tabs.remove(self.active_tab);
+        *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let _ = tab.terminal.child_killer.kill();
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.activate_tab(self.active_tab);
+    }
+
+    fn open_window(&self) -> Result<()> {
+        Command::new(std::env::current_exe().context("finding Rusmux executable")?)
+            .spawn()
+            .context("starting a new Rusmux window")?;
+        Ok(())
+    }
+
+    fn save_settings(&self) {
+        if let Err(err) = self.settings.save(&self.settings_path) {
+            eprintln!("rusmux: could not save preferences: {err:#}");
+        }
+    }
+
+    fn adjust_setting(&mut self, direction: i8) {
+        match self.settings_selection {
+            0 => {
+                self.settings.font_size = self
+                    .settings
+                    .font_size
+                    .saturating_add_signed(direction)
+                    .clamp(10, 32);
+                self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
+                self.glyph_cache.clear();
+                let size = self.window.inner_size();
+                self.resize(size);
+            }
+            1 => {
+                self.settings.scrollback = self
+                    .settings
+                    .scrollback
+                    .saturating_add_signed(isize::from(direction) * 1000)
+                    .clamp(1000, 100_000);
+            }
+            2 => {
+                let themes = [
+                    ("#101118", "#D9DCE5", "#89B4FA"),
+                    ("#FAFAFA", "#1F2430", "#0E7490"),
+                    ("#1E1E2E", "#CDD6F4", "#CBA6F7"),
+                    ("#282A36", "#F8F8F2", "#BD93F9"),
+                ];
+                let current = themes
+                    .iter()
+                    .position(|(bg, fg, accent)| {
+                        self.settings.background == *bg
+                            && self.settings.foreground == *fg
+                            && self.settings.accent == *accent
+                    })
+                    .unwrap_or(0);
+                let next = (current as i32 + i32::from(direction)).rem_euclid(themes.len() as i32)
+                    as usize;
+                (
+                    self.settings.background,
+                    self.settings.foreground,
+                    self.settings.accent,
+                ) = (
+                    themes[next].0.into(),
+                    themes[next].1.into(),
+                    themes[next].2.into(),
+                );
+            }
+            color_slot @ 3..=5 => {
+                const COLORS: [&str; 8] = [
+                    "#101118", "#D9DCE5", "#89B4FA", "#FAFAFA", "#1F2430", "#0E7490", "#1E1E2E",
+                    "#CBA6F7",
+                ];
+                let color = match color_slot {
+                    3 => &mut self.settings.background,
+                    4 => &mut self.settings.foreground,
+                    _ => &mut self.settings.accent,
+                };
+                let current = COLORS.iter().position(|value| value == color).unwrap_or(0);
+                let next = (current as i32 + i32::from(direction)).rem_euclid(COLORS.len() as i32)
+                    as usize;
+                *color = COLORS[next].into();
+            }
+            _ => {}
+        }
+        self.save_settings();
+        self.window.request_redraw();
+    }
+
+    fn handle_settings_key(&mut self, event: &KeyEvent) -> bool {
+        if event.state != ElementState::Pressed {
+            return true;
+        }
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.settings_open = false,
+            Key::Named(NamedKey::ArrowUp) => {
+                self.settings_selection = self.settings_selection.saturating_sub(1)
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.settings_selection = (self.settings_selection + 1).min(5)
+            }
+            Key::Named(NamedKey::ArrowLeft) => self.adjust_setting(-1),
+            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Enter) => {
+                self.adjust_setting(1)
+            }
+            _ => return true,
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    fn handle_palette_key(&mut self, event: &KeyEvent) -> bool {
+        if event.state != ElementState::Pressed {
+            return true;
+        }
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.palette_open = false,
+            Key::Named(NamedKey::ArrowUp) => {
+                self.palette_selection = self.palette_selection.saturating_sub(1)
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.palette_selection =
+                    (self.palette_selection + 1).min(actions::QUICK_ACTIONS.len() - 1)
+            }
+            Key::Named(NamedKey::Enter) => {
+                let action = &actions::QUICK_ACTIONS[self.palette_selection];
+                let result = self.open_tab(
+                    Some(action.program.into()),
+                    action.args.iter().map(|arg| (*arg).into()).collect(),
+                );
+                if let Err(err) = result {
+                    eprintln!("rusmux: could not start task: {err:#}");
+                }
+                self.palette_open = false;
+            }
+            _ => return true,
+        }
+        self.window.request_redraw();
+        true
+    }
+
     fn pixel_to_cell(&self, x: f64, y: f64) -> (u16, u16) {
         let col = ((x.max(0.0) as u32).saturating_sub(PAD_X) / self.metric.width.max(1))
-            .min(u32::from(self.terminal.cols - 1));
-        let row = ((y.max(0.0) as u32).saturating_sub(PAD_Y) / self.metric.height.max(1))
-            .min(u32::from(self.terminal.rows - 1));
+            .min(u32::from(self.active_terminal().cols - 1));
+        let row = ((y.max(0.0) as u32).saturating_sub(PAD_Y + TAB_BAR_HEIGHT)
+            / self.metric.height.max(1))
+        .min(u32::from(self.active_terminal().rows - 1));
         (row as u16, col as u16)
     }
 
     fn write_input(&mut self, bytes: &[u8]) {
         if let Err(err) = self
-            .terminal
+            .active_terminal_mut()
             .writer
             .write_all(bytes)
-            .and_then(|_| self.terminal.writer.flush())
+            .and_then(|_| self.active_terminal_mut().writer.flush())
         {
             eprintln!("rusmux: PTY write failed: {err}");
         }
-        self.terminal.scroll = 0;
-        self.terminal.parser.screen_mut().set_scrollback(0);
+        let terminal = self.active_terminal_mut();
+        terminal.scroll = 0;
+        terminal.parser.screen_mut().set_scrollback(0);
     }
 
     fn key_input(&mut self, event: KeyEvent) {
@@ -414,13 +692,63 @@ impl App {
         }
         let ctrl = self.modifiers.control_key();
         let super_key = self.modifiers.super_key();
+        let command_mod = ctrl || super_key;
+        let shift = self.modifiers.shift_key();
+        if self.settings_open {
+            self.handle_settings_key(&event);
+            return;
+        }
+        if self.palette_open {
+            self.handle_palette_key(&event);
+            return;
+        }
+        if command_mod && matches!(event.logical_key, Key::Character(ref c) if c == ",") {
+            self.settings_open = true;
+            self.window.request_redraw();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("p"))
+        {
+            self.palette_open = true;
+            self.palette_selection = 0;
+            self.window.request_redraw();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("t"))
+        {
+            if let Err(err) = self.open_tab(None, Vec::new()) {
+                eprintln!("rusmux: could not open tab: {err:#}");
+            }
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("w"))
+        {
+            self.close_active_tab();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("n"))
+        {
+            if let Err(err) = self.open_window() {
+                eprintln!("rusmux: could not open window: {err:#}");
+            }
+            return;
+        }
+        if command_mod && matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
+            let delta = if shift { self.tabs.len() - 1 } else { 1 };
+            self.activate_tab((self.active_tab + delta) % self.tabs.len());
+            return;
+        }
         if (ctrl || super_key)
             && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("c"))
-            && let (Some(start), Some(end), Some(clip)) = (
-                self.selection_start,
-                self.selection_end,
-                self.clipboard.as_mut(),
-            )
+            && let (Some(start), Some(end)) = (self.selection_start, self.selection_end)
         {
             let (a, b) = if start <= end {
                 (start, end)
@@ -428,12 +756,14 @@ impl App {
                 (end, start)
             };
             let text = self
-                .terminal
+                .active_terminal()
                 .parser
                 .screen()
                 .contents_between(a.0, a.1, b.0, b.1);
-            let _ = clip.set_text(text);
-            return;
+            if let Some(clip) = self.clipboard.as_mut() {
+                let _ = clip.set_text(text);
+                return;
+            }
         }
         if (ctrl || super_key)
             && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v"))
@@ -442,7 +772,7 @@ impl App {
                 .as_mut()
                 .and_then(|clip| clip.get_text().ok())
         {
-            let bracketed = self.terminal.parser.screen().bracketed_paste();
+            let bracketed = self.active_terminal().parser.screen().bracketed_paste();
             if bracketed {
                 self.write_input(b"\x1b[200~");
             }
@@ -498,7 +828,7 @@ impl App {
             return;
         }
         let (cols, rows) = grid_size(size, self.metric);
-        if cols == self.terminal.cols && rows == self.terminal.rows {
+        if cols == self.active_terminal().cols && rows == self.active_terminal().rows {
             return;
         }
         let pty_size = PtySize {
@@ -507,19 +837,21 @@ impl App {
             pixel_width: size.width.min(u16::MAX as u32) as u16,
             pixel_height: size.height.min(u16::MAX as u32) as u16,
         };
-        if let Err(e) = self.terminal.master.resize(pty_size) {
-            eprintln!("rusmux: resize failed: {e}");
-            return;
-        }
         let Some(rows) = NonZeroU16::new(rows) else {
             return;
         };
         let Some(cols) = NonZeroU16::new(cols) else {
             return;
         };
-        self.terminal.parser.set_size(rows, cols);
-        self.terminal.cols = cols.get();
-        self.terminal.rows = rows.get();
+        for tab in &mut self.tabs {
+            if let Err(e) = tab.terminal.master.resize(pty_size) {
+                eprintln!("rusmux: resize failed: {e}");
+                continue;
+            }
+            tab.terminal.parser.set_size(rows, cols);
+            tab.terminal.cols = cols.get();
+            tab.terminal.rows = rows.get();
+        }
         self.window.request_redraw();
     }
 
@@ -538,14 +870,96 @@ impl App {
                     .map_err(|_| anyhow::anyhow!("invalid framebuffer height"))?,
             )
             .map_err(|e| anyhow::anyhow!("resizing framebuffer: {e}"))?;
+        let visible_start = self.first_visible_tab(size.width);
+        let visible_count = (size.width.saturating_sub(36) / TAB_WIDTH).max(1) as usize;
         let mut buffer = self
             .surface
             .buffer_mut()
             .map_err(|e| anyhow::anyhow!("mapping framebuffer: {e}"))?;
-        buffer.fill(BG);
-        let screen = self.terminal.parser.screen();
-        for row in 0..self.terminal.rows {
-            for col in 0..self.terminal.cols {
+        let (background, foreground, accent) = self.settings.colors();
+        buffer.fill(background);
+        fill_rect(
+            &mut buffer,
+            size.width,
+            size.height,
+            0,
+            0,
+            size.width,
+            TAB_BAR_HEIGHT,
+            0x0018_1A24,
+        );
+        for (index, tab) in self
+            .tabs
+            .iter()
+            .enumerate()
+            .skip(visible_start)
+            .take(visible_count)
+        {
+            let x = (index - visible_start) as u32 * TAB_WIDTH;
+            let tab_bg = if index == self.active_tab {
+                0x0024_2734
+            } else {
+                0x0018_1A24
+            };
+            fill_rect(
+                &mut buffer,
+                size.width,
+                size.height,
+                x,
+                0,
+                TAB_WIDTH.saturating_sub(2),
+                TAB_BAR_HEIGHT,
+                tab_bg,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                &mut buffer,
+                size.width,
+                size.height,
+                x + 12,
+                7,
+                &tab.title.chars().take(16).collect::<String>(),
+                self.metric,
+                f32::from(self.settings.font_size),
+                if index == self.active_tab {
+                    foreground
+                } else {
+                    0x008F_93A2
+                },
+            );
+            if index == self.active_tab {
+                fill_rect(
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    TAB_BAR_HEIGHT - 2,
+                    TAB_WIDTH.saturating_sub(2),
+                    2,
+                    accent,
+                );
+            }
+        }
+        draw_text(
+            &self.font,
+            &mut self.scale_context,
+            &mut self.glyph_cache,
+            &mut buffer,
+            size.width,
+            size.height,
+            size.width.saturating_sub(26),
+            7,
+            "+",
+            self.metric,
+            f32::from(self.settings.font_size),
+            foreground,
+        );
+        let terminal = &self.tabs[self.active_tab].terminal;
+        let screen = terminal.parser.screen();
+        for row in 0..terminal.rows {
+            for col in 0..terminal.cols {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
@@ -553,8 +967,13 @@ impl App {
                     continue;
                 }
                 let x = PAD_X + u32::from(col) * self.metric.width;
-                let y = PAD_Y + u32::from(row) * self.metric.height;
-                let (mut fg, mut bg) = cell_colors(cell.fgcolor(), cell.bgcolor());
+                let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(row) * self.metric.height;
+                let (mut fg, mut bg) = cell_colors_with_defaults(
+                    cell.fgcolor(),
+                    cell.bgcolor(),
+                    foreground,
+                    background,
+                );
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -595,6 +1014,7 @@ impl App {
                         self.metric,
                         fg,
                         cell.bold(),
+                        f32::from(self.settings.font_size),
                     );
                 }
                 if cell.underline() {
@@ -612,9 +1032,9 @@ impl App {
             }
         }
         let (cursor_row, cursor_col) = screen.cursor_position();
-        if !screen.hide_cursor() && self.terminal.scroll == 0 {
+        if !screen.hide_cursor() && terminal.scroll == 0 {
             let x = PAD_X + u32::from(cursor_col) * self.metric.width;
-            let y = PAD_Y + u32::from(cursor_row) * self.metric.height;
+            let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(cursor_row) * self.metric.height;
             fill_rect(
                 &mut buffer,
                 size.width,
@@ -623,8 +1043,180 @@ impl App {
                 y + self.metric.height - 2,
                 self.metric.width,
                 2,
-                0x0089_B4FA,
+                accent,
             );
+        }
+        if self.settings_open {
+            let panel_x = size.width / 8;
+            let panel_y = size.height / 6;
+            let panel_w = size.width.saturating_sub(panel_x * 2);
+            fill_rect(
+                &mut buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y,
+                panel_w,
+                314,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                &mut buffer,
+                size.width,
+                size.height,
+                panel_x + 20,
+                panel_y + 16,
+                "Appearance and preferences",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            let (bg, fg, ac) = self.settings.colors();
+            let themes = [
+                ("#101118", "#D9DCE5", "#89B4FA", "Midnight"),
+                ("#FAFAFA", "#1F2430", "#0E7490", "Paper"),
+                ("#1E1E2E", "#CDD6F4", "#CBA6F7", "Catppuccin"),
+                ("#282A36", "#F8F8F2", "#BD93F9", "Dracula"),
+            ];
+            let theme = themes
+                .iter()
+                .find(|(b, f, a, _)| {
+                    self.settings.background == *b
+                        && self.settings.foreground == *f
+                        && self.settings.accent == *a
+                })
+                .map(|(_, _, _, name)| *name)
+                .unwrap_or("Custom");
+            let settings_lines = [
+                format!("Font size: {} pt", self.settings.font_size),
+                format!("Scrollback: {} lines", self.settings.scrollback),
+                format!("Theme: {theme}"),
+                format!("Background: {}", self.settings.background),
+                format!("Foreground: {}", self.settings.foreground),
+                format!("Accent: {}", self.settings.accent),
+            ];
+            for (index, line) in settings_lines.iter().enumerate() {
+                let y = panel_y + 54 + index as u32 * 30;
+                if index == self.settings_selection {
+                    fill_rect(
+                        &mut buffer,
+                        size.width,
+                        size.height,
+                        panel_x + 10,
+                        y - 4,
+                        panel_w.saturating_sub(20),
+                        26,
+                        0x0032_3544,
+                    );
+                }
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 20,
+                    y,
+                    line,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    if index == self.settings_selection {
+                        fg
+                    } else {
+                        bg ^ 0x00A0_A0A0
+                    },
+                );
+            }
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                &mut buffer,
+                size.width,
+                size.height,
+                panel_x + 20,
+                panel_y + 284,
+                "Up/Down select  Left/Right change  Enter increase  Esc close",
+                self.metric,
+                f32::from(self.settings.font_size),
+                ac,
+            );
+        } else if self.palette_open {
+            let panel_x = size.width / 10;
+            let panel_y = size.height / 8;
+            let panel_w = size.width.saturating_sub(panel_x * 2);
+            let panel_h = 86 + actions::QUICK_ACTIONS.len() as u32 * 44;
+            fill_rect(
+                &mut buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                &mut buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 14,
+                "Quick actions - local developer and security checks",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            for (index, action) in actions::QUICK_ACTIONS.iter().enumerate() {
+                let y = panel_y + 48 + index as u32 * 44;
+                if index == self.palette_selection {
+                    fill_rect(
+                        &mut buffer,
+                        size.width,
+                        size.height,
+                        panel_x + 8,
+                        y - 4,
+                        panel_w.saturating_sub(16),
+                        40,
+                        0x0032_3544,
+                    );
+                }
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 18,
+                    y,
+                    action.title,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    foreground,
+                );
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 18,
+                    y + 17,
+                    action.detail,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    0x00A6_A9B6,
+                );
+            }
         }
         buffer
             .present()
@@ -633,13 +1225,61 @@ impl App {
     }
 }
 
+fn resolve_program(program: String) -> String {
+    if program == "cargo"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let cargo = PathBuf::from(home).join(".cargo/bin/cargo");
+        if cargo.is_file() {
+            return cargo.to_string_lossy().into_owned();
+        }
+    }
+    program
+}
+
 fn grid_size(size: PhysicalSize<u32>, metric: CellMetric) -> (u16, u16) {
     let cols = size.width.saturating_sub(PAD_X * 2) / metric.width.max(1);
-    let rows = size.height.saturating_sub(PAD_Y * 2) / metric.height.max(1);
+    let rows = size.height.saturating_sub(PAD_Y + TAB_BAR_HEIGHT + PAD_Y) / metric.height.max(1);
     (
         cols.clamp(2, u16::MAX as u32) as u16,
         rows.clamp(2, u16::MAX as u32) as u16,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    font: &FontFace,
+    scale_context: &mut ScaleContext,
+    cache: &mut HashMap<(char, bool), CachedGlyph>,
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    text: &str,
+    metric: CellMetric,
+    font_size: f32,
+    color: u32,
+) {
+    let mut px = x;
+    for ch in text.chars() {
+        draw_char(
+            font,
+            scale_context,
+            cache,
+            buffer,
+            width,
+            height,
+            ch,
+            px,
+            y,
+            metric,
+            color,
+            false,
+            font_size,
+        );
+        px = px.saturating_add(metric.width);
+    }
 }
 
 fn load_font() -> Result<FontFace> {
@@ -684,16 +1324,16 @@ fn load_font_file(path: &std::path::Path) -> Result<FontFace> {
     Ok(FontFace { bytes, offset, key })
 }
 
-fn measure_cell(font: &FontFace) -> CellMetric {
+fn measure_cell(font: &FontFace, font_size: f32) -> CellMetric {
     let font = font.as_ref();
-    let metrics = font.metrics(&[]).scale(FONT_SIZE);
-    let glyph_metrics = font.glyph_metrics(&[]).scale(FONT_SIZE);
+    let metrics = font.metrics(&[]).scale(font_size);
+    let glyph_metrics = font.glyph_metrics(&[]).scale(font_size);
     let m = font.charmap().map('M');
     CellMetric {
         width: glyph_metrics.advance_width(m).ceil() as u32 + 1,
         height: (metrics.ascent - metrics.descent + metrics.leading)
             .ceil()
-            .max(FONT_SIZE) as u32,
+            .max(font_size) as u32,
         baseline: metrics.ascent.ceil() as u32,
     }
 }
@@ -712,6 +1352,7 @@ fn draw_char(
     cell: CellMetric,
     color: u32,
     bold: bool,
+    font_size: f32,
 ) {
     let key = (ch, bold);
     if cache.len() >= 4096 && !cache.contains_key(&key) {
@@ -719,7 +1360,7 @@ fn draw_char(
     }
     let glyph = cache
         .entry(key)
-        .or_insert_with(|| rasterize_glyph(font, scale_context, ch, bold));
+        .or_insert_with(|| rasterize_glyph(font, scale_context, ch, bold, font_size));
     let centered = ((cell.width as i32 - glyph.width as i32) / 2).max(0);
     let ox = x as i32 + centered + glyph.left;
     let oy = y as i32 + cell.baseline as i32 - glyph.top;
@@ -745,10 +1386,11 @@ fn rasterize_glyph(
     context: &mut ScaleContext,
     ch: char,
     bold: bool,
+    font_size: f32,
 ) -> CachedGlyph {
     let font_ref = font.as_ref();
     let glyph_id = font_ref.charmap().map(ch);
-    let mut scaler = context.builder(font_ref).size(FONT_SIZE).hint(true).build();
+    let mut scaler = context.builder(font_ref).size(font_size).hint(true).build();
     let sources = [Source::Outline];
     let mut render = Render::new(&sources);
     render
@@ -810,9 +1452,14 @@ fn fill_rect(
     }
 }
 
-fn cell_colors(fg: vt100::Color, bg: vt100::Color) -> (u32, u32) {
-    let f = color_rgb(fg, FG);
-    let b = color_rgb(bg, BG);
+fn cell_colors_with_defaults(
+    fg: vt100::Color,
+    bg: vt100::Color,
+    default_fg: u32,
+    default_bg: u32,
+) -> (u32, u32) {
+    let f = color_rgb(fg, default_fg);
+    let b = color_rgb(bg, default_bg);
     (f, b)
 }
 

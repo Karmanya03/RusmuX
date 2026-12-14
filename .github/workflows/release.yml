@@ -1,0 +1,90 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "$GITHUB_REF_NAME" = "v$version"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "RusmuX $version" --notes-file .github/release-notes-v1.0.0.md
+
+  build-native:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux desktop build libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package binary and icons
+        run: sh scripts/package-binary.sh ${{ matrix.target }}
+      - name: Upload assets to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 --clobber
+
+  build-musl:
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build dynamic musl binary in Alpine
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -w /workspace alpine:3.22 sh -euxc '
+            apk add --no-cache binutils ca-certificates curl build-base pkgconf libx11-dev libxcb-dev libxkbcommon-dev libxkbcommon-x11-dev wayland-dev
+            export HOME=/tmp/rust-home
+            mkdir -p "$HOME"
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+            rustup target add x86_64-unknown-linux-musl
+            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --target x86_64-unknown-linux-musl
+            readelf -l target/x86_64-unknown-linux-musl/release/rusmux | grep -F "/lib/ld-musl-x86_64.so.1"
+          '
+      - name: Package musl binary and icons
+        run: sh scripts/package-binary.sh x86_64-unknown-linux-musl
+      - name: Upload musl assets to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 --clobber
+
+  publish-release:
+    needs: [build-native, build-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish only after every binary build succeeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest=true

@@ -53,6 +53,7 @@ fi
 
 cargo build --manifest-path "$repo_root/Cargo.toml" --release
 release_bin="$repo_root/target/release/rusmux"
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo_root/Cargo.toml" | head -n 1)
 if [ ! -x "$release_bin" ]; then
     printf 'Release binary was not created at %s\n' "$release_bin" >&2
     exit 1
@@ -131,7 +132,7 @@ elif [ "$kernel" = Darwin ]; then
     install -m 644 "$repo_root/assets/icons/rusmux-1024.png" "$iconset/icon_512x512@2x.png"
     iconutil --convert icns "$iconset" --output "$app/Contents/Resources/Rusmux.icns"
     rm -rf "$iconset"
-    cat > "$app/Contents/Info.plist" <<'PLIST'
+    cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -141,7 +142,7 @@ elif [ "$kernel" = Darwin ]; then
     <key>CFBundleName</key><string>Rusmux</string>
     <key>CFBundleIconFile</key><string>Rusmux</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict>
 </plist>

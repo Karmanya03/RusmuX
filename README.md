@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue" alt="Linux and macOS">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/status-early%20days-yellow" alt="Early development">
+    <img src="https://img.shields.io/badge/version-1.0.0-blue" alt="Version 1.0.0">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,22 +22,58 @@
 
 ## The honest opening
 
-RusmuX is early-stage. It opens a shell and handles common terminal work; it is **not yet a Kitty replacement**, and we do not claim it is faster than Kitty. That claim needs real, repeatable benchmarks, not a confident adjective wearing a tiny benchmark hat.
+RusmuX 1.0.0 is a usable first release. It opens a shell and handles common terminal work; it is **not yet a Kitty replacement**, and we do not claim it is faster than Kitty. That claim needs real, repeatable benchmarks, not a confident adjective wearing a tiny benchmark hat.
 
 ## What it can do
 
 - Open a native, resizable window and run your shell through a real PTY.
 - Parse common VT-style output, alternate screens, ANSI attributes, 256-color and RGB cells, and bounded scrollback.
 - Handle keyboard navigation, Ctrl-letter input, clipboard copy/paste, bracketed paste, and drag selection.
+- Open multiple independent PTY tabs in one window, switch with `Ctrl+Tab`, and open separate windows with `Ctrl+Shift+N`.
+- Customize font size, scrollback limit, and colors in the built-in preferences panel (`Ctrl+,`); preferences persist in a TOML file.
+- Launch allowlisted local developer/security checks from the quick-action palette (`Ctrl+Shift+P`) without typing command lines.
 - Render with a CPU framebuffer and a bounded glyph cache.
 - Use the RusmuX logo as the app icon on the window, Linux launcher, and macOS app bundle.
 - Keep PTY output buffering bounded and give useful errors when startup or terminal I/O fails.
 
-No tabs, panes, GPU renderer, font shaping, terminal image protocols, or complete terminal compatibility yet. See [current limits](#known-limits), or the [roadmap](ROADMAP.md) for what we want to explore next.
+No panes, GPU renderer, font shaping, terminal image protocols, or complete terminal compatibility yet. See [current limits](#known-limits), or the [roadmap](ROADMAP.md) for what we want to explore next.
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Shift+T` | New shell tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+Shift+W` | Close active tab |
+| `Ctrl+Shift+N` | Open a separate RusmuX window |
+| `Ctrl+,` | Appearance and preferences |
+| `Ctrl+Shift+P` | Quick action palette |
+
+On macOS, the Command key works in place of Ctrl for these shortcuts. The quick-action palette includes formatting, strict Clippy, tests, Rust dependency audit, and Git status/diff checks. Actions run as separate tabs and require selecting an entry and pressing Enter. They do not evaluate arbitrary shell text.
+
+The appearance panel changes font size and color settings immediately and saves them to `~/.config/rusmux/config.toml` (or `$XDG_CONFIG_HOME/rusmux/config.toml`; macOS uses `~/Library/Application Support/Rusmux/config.toml`). The scrollback limit applies to new tabs and the next launch; existing parsers keep the limit they started with. You can edit the TOML file directly for custom hex colors.
 
 ## Get it running
 
-You need Git, Rust 1.88+, and a working Linux or macOS desktop development environment. On Linux, install the native build packages first (Debian, Ubuntu, or Kali example):
+### Install a release binary (recommended)
+
+The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 1.0.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.0.0/scripts/install-release.sh | sh
+```
+
+The default installer registers RusmuX as `x-terminal-emulator` on supported Debian-family and Fedora-family distributions, which asks `sudo` to install a small launcher in `/usr/local/bin`. To install only for your account and skip that system-wide default-terminal registration:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.0.0/scripts/install-release.sh | sh -s -- --no-default
+```
+
+The GNU Linux archives are built on Ubuntu 22.04 for a broad glibc baseline. The `linux-x86_64-musl` archive is dynamically linked to musl; it still needs the Linux desktop libraries supplied by the system. It is not a fully static, dependency-free GUI binary. RusmuX publishes Linux x86_64 GNU and musl, Linux ARM64 GNU, and macOS Intel and Apple Silicon archives. Unsupported OS/CPU combinations get a clear installer error.
+
+### Build from source
+
+For development, install Git, Rust 1.88+, and a working Linux or macOS desktop development environment. On Linux, install the native build packages first (Debian, Ubuntu, or Kali example):
 
 ```sh
 sudo apt update && sudo apt install -y build-essential pkg-config libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
@@ -45,7 +81,7 @@ sudo apt update && sudo apt install -y build-essential pkg-config libx11-dev lib
 
 On macOS, install Xcode Command Line Tools with `xcode-select --install`. Install Rust with [rustup](https://rust-lang.org/tools/install) if needed.
 
-**One-line install:** this clones the latest `main`, builds RusmuX, installs the app and icons, adds `~/.local/bin` to your detected shell profile, and launches no remote script. Run it in your Linux or macOS terminal:
+The source installer clones the repository, builds RusmuX, installs the app and icons, adds `~/.local/bin` to your detected shell profile, and launches no remote script. Run it in your Linux or macOS terminal:
 
 ```sh
 git clone --depth 1 https://github.com/Karmanya03/RusmuX.git "$HOME/RusmuX" && (cd "$HOME/RusmuX" && sh scripts/install.sh)
@@ -117,7 +153,7 @@ More detail lives in [ARCHITECTURE.md](ARCHITECTURE.md). The key design choice: 
 
 ## Known limits
 
-RusmuX does not yet implement Kitty/Sixel/iTerm2 image protocols, GPU rendering, tabs or panes, font fallback or shaping, mouse reporting to terminal programs, hyperlinks, configurable profiles, or all terminal query replies. Some full-screen applications may rely on unsupported behavior. Keep your regular terminal installed; RusmuX is still learning its letters.
+RusmuX does not yet implement Kitty/Sixel/iTerm2 image protocols, GPU rendering, panes, font fallback or shaping, mouse reporting to terminal programs, hyperlinks, or all terminal query replies. Some full-screen applications may rely on unsupported behavior. Keep your regular terminal installed; RusmuX is still learning its letters.
 
 The renderer uses a CPU framebuffer. Performance improvements and measurement plans are in [ROADMAP.md](ROADMAP.md). Comparisons with Kitty or other terminals should wait for matched workloads on the same hardware.
 

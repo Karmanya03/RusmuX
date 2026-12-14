@@ -71,15 +71,17 @@ Input travels in the opposite direction: window key or paste events are encoded 
 | Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
 | CLI | `clap` | Parse shell selection and command arguments |
 
-The event loop owns `App` and `Terminal`. The reader thread owns its PTY reader and sends immutable byte chunks through a bounded 64-item synchronous channel, then sends a small winit wakeup event. At 16 KiB per read, queued PTY output is capped near 1 MiB; if the UI falls behind, the reader blocks and PTY backpressure slows the child instead of growing an unbounded event queue. The child-watcher thread waits for the shell and updates a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of the screen grid.
+The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY parser, writer, child process control handle, and bounded output receiver. Reader threads send immutable byte chunks through a 64-item synchronous channel and a small winit wakeup event. At 16 KiB per read, each tab's queued PTY output is capped near 1 MiB; if the UI falls behind, that reader blocks and PTY backpressure slows its child. Child-watcher threads wait for each shell and update a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of screen grids.
 
 ## Startup and runtime flow
 
 1. Parse `--shell` and trailing command arguments. If no shell is specified, use `$SHELL`; otherwise let `portable-pty` select the platform default program.
 2. Create a native window, softbuffer context/surface, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
-4. Parse PTY output on the event loop. Render the current visible grid when the window requests a redraw.
-5. On resize, update the PTY and parser dimensions. On close, mark the session inactive and exit the event loop; dropping the PTY master lets the platform PTY implementation clean up the terminal side.
+4. Parse PTY output for each tab on the event loop. Render the active tab and tab strip when the window requests a redraw.
+5. On resize, update every tab's PTY and parser dimensions. Closing a tab terminates only its child; closing the window terminates all remaining tabs.
+
+Keyboard shortcuts create/switch/close tabs and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed list of direct program/argument pairs in new tabs; it does not pass user-provided command strings through a shell. Appearance settings are read from and saved to a user TOML file. The palette currently covers formatting, Clippy, tests, `cargo audit`, and Git review commands.
 
 ## Failure handling
 
@@ -95,7 +97,10 @@ The event loop owns `App` and `Terminal`. The reader thread owns its PTY reader 
 
 ```mermaid
 flowchart TD
-    Start[Run scripts/install.sh] --> Kernel{uname kernel}
+    Start{Choose installer} -->|Build from source| Source[scripts/install.sh]
+    Start -->|Verified release archive| Binary[scripts/install-binary.sh]
+    Source --> Kernel{uname kernel}
+    Binary --> Kernel
     Kernel -->|Linux| Distro[Read /etc/os-release]
     Kernel -->|Darwin| Mac[Create ~/Applications/Rusmux.app]
     Distro --> UserBin[Install to ~/.local/bin]
@@ -113,7 +118,7 @@ The installer performs a user install and attempts to set Linux's `x-terminal-em
 
 ## Current design limits
 
-The renderer is a software framebuffer, not a GPU renderer. `vt100` supplies a useful screen parser but Rusmux does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, or Kitty/Sixel/iTerm2 image protocols. Tabs, panes, configuration profiles, and a multi-platform release/update channel are also absent. These are known design gaps, not hidden optional modules.
+The renderer is a software framebuffer, not a GPU renderer. `vt100` supplies a useful screen parser but Rusmux does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, panes, or Kitty/Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
 
 The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
 

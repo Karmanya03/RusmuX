@@ -1,6 +1,6 @@
 # Rusmux roadmap
 
-Rusmux is currently a single-window, CPU-rendered terminal. This roadmap describes design goals, not features that are already implemented. Speed claims will be based on repeatable measurements against named terminal versions and workloads on the same hardware.
+Rusmux is currently a CPU-rendered terminal with multiple PTY tabs and preferences. This roadmap describes future goals beyond the 1.0.0 feature set. Speed claims will be based on repeatable measurements against named terminal versions and workloads on the same hardware.
 
 ## Performance work
 
