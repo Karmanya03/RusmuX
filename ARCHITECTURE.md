@@ -79,7 +79,7 @@ Input travels in the opposite direction: window key or paste events are encoded 
 | PTY/process | `portable-pty` | Create a native PTY, spawn the selected shell, read output off the UI thread, write user input, and propagate terminal dimensions |
 | Terminal state | `vt100` | Parse terminal output into a cell grid with colors, cursor, alternate screen, and scrollback |
 | Terminal callbacks | `TerminalCallbacks` | Capture OSC window-title changes for the window title |
-| Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable CPU frame; present it through WGPU when available, with a software window-surface fallback |
+| Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable packed CPU frame; copy it directly to the WGPU texture, swizzle color channels in a cached GPU shader, and present it, with a software window-surface fallback |
 | Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG Kitty transfers, chunk assembly, a capped image cache, basic placements, and deletion |
 | Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
 | CLI | `clap` | Parse shell selection and command arguments |
@@ -89,7 +89,7 @@ The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY p
 ## Startup and runtime flow
 
 1. Parse `--shell` and trailing command arguments. If no shell is specified, use `$SHELL`; otherwise let `portable-pty` select the platform default program.
-2. Create a native window, initialize WGPU presentation with a softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
+2. Create a native window, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
 4. Parse PTY output and scan a bounded side channel for Kitty direct-PNG sequences. Render the active tab's one or two panes and tab strip when the window requests a redraw.
 5. On resize, update every tab and pane's PTY/parser dimensions. Closing a pane or tab terminates only its child processes; closing the window terminates all remaining processes.
@@ -132,7 +132,7 @@ The installer performs a user install and attempts to set Linux's `x-terminal-em
 
 ## Current design limits
 
-The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU presents that frame when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. `vt100` supplies a useful screen parser but RusmuX does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, nested panes, or Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
+The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU copies packed pixels and performs channel conversion/presentation when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. No Kitty performance-parity claim is made: repeatable, controlled comparisons against a named Kitty version on matching hardware have not been run. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. `vt100` supplies a useful screen parser but RusmuX does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, nested panes, or Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
 
 The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
 

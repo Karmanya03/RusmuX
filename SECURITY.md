@@ -8,7 +8,7 @@ Supported versions: only the latest source on the default branch is currently su
 
 ## Audit snapshot
 
-The latest audit on 2026-12-14 ran `cargo audit` against the checked-in 1.1.0 development lockfile (334 resolved crate dependencies, including the WGPU backend). It reported **no known vulnerable advisories** and one informational unmaintained-dependency warning:
+The latest audit on 2026-12-14 ran `cargo audit` against the checked-in 1.2.0 lockfile (334 resolved crate dependencies, including the WGPU backend). It reported **no known vulnerable advisories** and one informational unmaintained-dependency warning:
 
 - [`RUSTSEC-2026-0192`](https://rustsec.org/advisories/RUSTSEC-2026-0192.html): `ttf-parser 0.25.1` is unmaintained, with no fixed release listed by RustSec. It enters the Linux dependency graph through `winit -> sctk-adwaita -> ab_glyph -> owned_ttf_parser -> ttf-parser`; the app's own font rasterization uses `swash`. `winit` still brings the target-specific dependency, so the warning remains in `cargo audit`. The RustSec advisory classifies this as unmaintained, not as a confirmed vulnerability. A [public upstream issue](https://github.com/harfbuzz/ttf-parser/issues/217) mentions a privately discussed possible algorithmic-complexity denial of service, but does not publish a reproduction or establish that this app is exploitable. Treat this as an unresolved upstream risk, keep monitoring the dependency tree, and do not suppress the advisory.
 

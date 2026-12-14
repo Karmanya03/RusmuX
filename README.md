@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue" alt="Linux and macOS">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-1.1.0--dev-orange" alt="Version 1.1.0 development">
+    <img src="https://img.shields.io/badge/version-1.2.0-blue" alt="Version 1.2.0">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 1.0.0 is the latest tagged release. The `main` branch is now developing version 1.1.0 with split panes, a hybrid WGPU path, and an initial Kitty PNG subset; these new features are not in the 1.0.0 download yet. It is **not yet a Kitty replacement**, and we do not claim it is faster than Kitty. That claim needs real, repeatable benchmarks, not a confident adjective wearing a tiny benchmark hat.
+RusmuX 1.2.0 includes split panes, a WGPU presentation path with GPU-side framebuffer channel conversion, and an initial Kitty PNG subset. It remains a CPU-rasterized terminal, and no Kitty performance-parity claim is made: the project has not completed controlled, same-machine benchmarks against Kitty.
 
 ## What it can do
 
@@ -33,7 +33,7 @@ RusmuX 1.0.0 is the latest tagged release. The `main` branch is now developing v
 - Split a tab into two independently running shell panes with `Ctrl+Shift+D`; focus either pane with `Alt+Left` / `Alt+Right`, and close the focused pane with `Ctrl+Shift+W`.
 - Customize font size, scrollback limit, and colors in the built-in preferences panel (`Ctrl+,`); preferences persist in a TOML file.
 - Launch allowlisted local developer/security checks from the quick-action palette (`Ctrl+Shift+P`) without typing command lines.
-- Present frames through WGPU when an adapter is available, with a software-surface fallback for VMs and older systems. Cell and glyph rasterization remains CPU-side in this hybrid renderer.
+- Present frames through WGPU when an adapter is available, with a software-surface fallback for VMs and older systems. The GPU handles packed-frame channel conversion and presentation; cell and glyph rasterization remains CPU-side.
 - Display direct PNG images sent through a bounded subset of the Kitty graphics protocol, including chunked transfers, image reuse, and basic deletion.
 - Use the RusmuX logo as the app icon on the window, Linux launcher, and macOS app bundle.
 - Keep PTY output buffering bounded and give useful errors when startup or terminal I/O fails.
@@ -55,7 +55,7 @@ RusmuX is still filling out pane, rendering, and image-protocol support. See [cu
 
 On macOS, the Command key works in place of Ctrl for these shortcuts. The quick-action palette includes formatting, strict Clippy, tests, Rust dependency audit, and Git status/diff checks. Actions run as separate tabs and require selecting an entry and pressing Enter. They do not evaluate arbitrary shell text.
 
-The graphics path tries WGPU first and falls back to a software window surface when no usable GPU adapter is available. Set `RUSMUX_RENDERER=software` to force the fallback, or `RUSMUX_RENDERER=gpu` to require WGPU (startup returns an error if it cannot initialize). The current WGPU path presents the CPU-rendered frame; it does not yet rasterize terminal cells or glyphs directly on the GPU.
+The graphics path tries WGPU first and falls back to a software window surface when no usable GPU adapter is available. Set `RUSMUX_RENDERER=software` to force the fallback, or `RUSMUX_RENDERER=gpu` to require WGPU (startup returns an error if it cannot initialize). In WGPU mode, the app copies packed CPU pixels directly and uses a cached shader for channel conversion and presentation; terminal cells, glyphs, and Kitty images are still rasterized on the CPU.
 
 The appearance panel changes font size and color settings immediately and saves them to `~/.config/rusmux/config.toml` (or `$XDG_CONFIG_HOME/rusmux/config.toml`; macOS uses `~/Library/Application Support/Rusmux/config.toml`). The scrollback limit applies to new tabs and the next launch; existing parsers keep the limit they started with. You can edit the TOML file directly for custom hex colors.
 
@@ -63,16 +63,16 @@ The appearance panel changes font size and color settings immediately and saves 
 
 ### Install a release binary (recommended)
 
-The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 1.0.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. These stable binaries do not yet include the 1.1.0 development features listed above. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro.
+The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 1.2.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.0.0/scripts/install-release.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.2.0/scripts/install-release.sh | sh
 ```
 
 The default installer registers RusmuX as `x-terminal-emulator` on supported Debian-family and Fedora-family distributions, which asks `sudo` to install a small launcher in `/usr/local/bin`. To install only for your account and skip that system-wide default-terminal registration:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.0.0/scripts/install-release.sh | sh -s -- --no-default
+curl -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/v1.2.0/scripts/install-release.sh | sh -s -- --no-default
 ```
 
 The GNU Linux archives are built on Ubuntu 22.04 for a broad glibc baseline. The `linux-x86_64-musl` archive is dynamically linked to musl; it still needs the Linux desktop libraries supplied by the system. It is not a fully static, dependency-free GUI binary. RusmuX publishes Linux x86_64 GNU and musl, Linux ARM64 GNU, and macOS Intel and Apple Silicon archives. Unsupported OS/CPU combinations get a clear installer error.

@@ -1,6 +1,6 @@
 [package]
 name = "rusmux"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A graphical Rust terminal emulator for Linux and macOS"
@@ -10,6 +10,7 @@ license = "MIT"
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false }
 base64 = "0.22"
+bytemuck = "1.25"
 clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 pixels = "0.17.2"
@@ -20,6 +21,9 @@ softbuffer = "0.4"
 toml = "0.8"
 vt100 = "0.18"
 winit = "0.30"
+
+[dev-dependencies]
+naga = { version = "29", features = ["wgsl-in"] }
 
 [profile.release]
 lto = "thin"
