@@ -384,6 +384,9 @@ struct App {
     working_set_status: Option<String>,
     started_at: Instant,
     first_frame_elapsed: Option<Duration>,
+    render_profile_enabled: bool,
+    render_profile_frames: u64,
+    render_profile_samples: VecDeque<(Duration, Duration)>,
     resource_panel_open: bool,
     command_blocks_open: bool,
     resource_selection: usize,
@@ -1400,6 +1403,10 @@ fn main() -> Result<()> {
         working_set_status: None,
         started_at,
         first_frame_elapsed: None,
+        render_profile_enabled: std::env::var("RUSMUX_PROFILE_RENDER")
+            .is_ok_and(|value| value == "1"),
+        render_profile_frames: 0,
+        render_profile_samples: VecDeque::with_capacity(120),
         resource_panel_open: false,
         command_blocks_open: false,
         resource_selection: 0,
@@ -3495,6 +3502,7 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
+        let frame_started = Instant::now();
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -4694,12 +4702,53 @@ impl App {
                 accent,
             );
         }
+        let composition_time = frame_started.elapsed();
         self.renderer.present(buffer, size.width, size.height)?;
+        if self.render_profile_enabled {
+            self.render_profile_frames += 1;
+            self.render_profile_samples
+                .push_back((composition_time, frame_started.elapsed()));
+            if self.render_profile_samples.len() > 120 {
+                self.render_profile_samples.pop_front();
+            }
+            if self.render_profile_frames % 120 == 0 {
+                let mut composition: Vec<Duration> = self
+                    .render_profile_samples
+                    .iter()
+                    .map(|(composition, _)| *composition)
+                    .collect();
+                let mut total: Vec<Duration> = self
+                    .render_profile_samples
+                    .iter()
+                    .map(|(_, total)| *total)
+                    .collect();
+                composition.sort_unstable();
+                total.sort_unstable();
+                eprintln!(
+                    "rusmux: render profile last {} frames: compose p50={:.2}ms p95={:.2}ms; compose+present p50={:.2}ms p95={:.2}ms",
+                    composition.len(),
+                    percentile_ms(&composition, 50),
+                    percentile_ms(&composition, 95),
+                    percentile_ms(&total, 50),
+                    percentile_ms(&total, 95),
+                );
+            }
+        }
         if self.first_frame_elapsed.is_none() {
             self.first_frame_elapsed = Some(self.started_at.elapsed());
         }
         Ok(())
     }
+}
+
+fn percentile_ms(sorted_samples: &[Duration], percentile: usize) -> f64 {
+    if sorted_samples.is_empty() {
+        return 0.0;
+    }
+    let index = ((sorted_samples.len() * percentile).div_ceil(100))
+        .saturating_sub(1)
+        .min(sorted_samples.len() - 1);
+    sorted_samples[index].as_secs_f64() * 1_000.0
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -5955,11 +6004,12 @@ mod security_tests {
         HyperlinkSpan, MAX_TAB_NAME_CHARS, TerminalCallbacks, append_sanitized_text,
         can_pause_terminal, concise_tab_title, cursor_key_bytes, cursor_style_kind,
         effective_high_contrast, encode_mouse_event, find_screen_matches, hyperlink_contains,
-        is_multiline_paste, normalize_tab_name, paste_line_count, sanitize_paste_text,
-        sanitize_window_title, scrollbar_thumb_position, settings, should_throttle_child,
-        should_trim_working_set, unique_tab_names, validate_hyperlink_uri,
+        is_multiline_paste, normalize_tab_name, paste_line_count, percentile_ms,
+        sanitize_paste_text, sanitize_window_title, scrollbar_thumb_position, settings,
+        should_throttle_child, should_trim_working_set, unique_tab_names, validate_hyperlink_uri,
         visible_hyperlink_ranges, wrap_text,
     };
+    use std::time::Duration;
     use vt100::MouseProtocolEncoding;
     use winit::keyboard::NamedKey;
 
@@ -5973,6 +6023,35 @@ mod security_tests {
         assert!(left > right);
         assert!(super::split_left_width(width, 0.0) > 0);
         assert!(super::split_right_width(width, 1.0) > 0);
+    }
+
+    #[test]
+    fn render_profile_percentiles_use_nearest_rank_and_handle_empty_samples() {
+        assert_eq!(percentile_ms(&[], 95), 0.0);
+        assert_eq!(
+            percentile_ms(
+                &[
+                    Duration::from_millis(1),
+                    Duration::from_millis(2),
+                    Duration::from_millis(3),
+                    Duration::from_millis(4),
+                ],
+                50,
+            ),
+            2.0
+        );
+        assert_eq!(
+            percentile_ms(
+                &[
+                    Duration::from_millis(1),
+                    Duration::from_millis(2),
+                    Duration::from_millis(3),
+                    Duration::from_millis(4),
+                ],
+                95,
+            ),
+            4.0
+        );
     }
 
     #[test]
