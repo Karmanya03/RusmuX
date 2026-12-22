@@ -11,7 +11,7 @@ RusmuX 2.2.0 expands the terminal compatibility layer with tested replies to com
 - Linux, macOS, and Windows CI each run formatting, Clippy, tests, and an optimized build.
 - `RUSMUX_PROFILE_RENDER=1` logs rolling p50/p95 frame composition and composition-plus-presentation timing for local performance work.
 - Workspace restore now remembers valid OSC 7 working directories per pane; Bash, Zsh, Fish, and PowerShell integrations report the current directory.
-- The Kitty PNG subset now stores images with `a=t`, supports protocol/feature queries and acknowledgements, and keeps the existing transmit/place, cached put, chunked upload, and bounded deletion paths.
+- The Kitty graphics subset supports bounded direct PNG/RGB/RGBA data, image storage (`a=t`), protocol/feature queries and acknowledgements, transmit/place, cached put, chunked upload, and bounded deletion.
 
 ### Known limits
 

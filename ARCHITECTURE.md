@@ -83,7 +83,7 @@ Input travels in the opposite direction: window key or paste events are encoded 
 | Terminal replies | `terminal_queries.rs` | Bounded scanner for DSR, DA, DECRQM, OSC color and text/cell/pixel size queries; original output bytes still go to `vt100` |
 | Terminal callbacks | `TerminalCallbacks` | Capture OSC titles, bounded OSC 8 links, and bounded OSC 133 command metadata |
 | Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable packed CPU frame; copy it directly to the WGPU texture, swizzle color channels in a cached GPU shader, and present it, with a software window-surface fallback |
-| Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG Kitty transfers, chunk assembly, a capped image cache, basic placements/deletion, and protocol query/acknowledgement replies |
+| Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG/RGB/RGBA Kitty transfers, chunk assembly, a capped image cache, basic placements/deletion, and protocol query/acknowledgement replies |
 | Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled; pasted control characters are stripped and multi-line pastes require confirmation |
 | Preferences and local storage | `settings.rs`, `workspace.rs`, `history.rs`, `storage.rs` | Validate and persist preferences, workspace layout, and opt-in local history; atomic private writes, size limits, and symlink refusal |
 | Startup banner | `banner.rs` | Build the local cyber-security welcome card from allowlisted identity values, time-aware greeting, random art, and a security tip |

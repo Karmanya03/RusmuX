@@ -212,7 +212,8 @@ impl KittyGraphics {
     ) -> Vec<u8> {
         match params.get("a").map(String::as_str).unwrap_or("t") {
             "t" | "T" => {
-                if params.get("f").map(String::as_str) != Some("100")
+                let format = params.get("f").map(String::as_str).unwrap_or("32");
+                if !matches!(format, "24" | "32" | "100")
                     || params.get("t").is_some_and(|medium| medium != "d")
                     || params.contains_key("o")
                 {
@@ -228,7 +229,7 @@ impl KittyGraphics {
                 let Ok(png) = STANDARD.decode(encoded) else {
                     return self.reply_error(params, "EINVAL");
                 };
-                let Some(image) = decode_png(&png) else {
+                let Some(image) = decode_payload(format, params, &png) else {
                     return self.reply_error(params, "EINVAL");
                 };
                 let requested_id = params.get("i").and_then(|value| value.parse::<u32>().ok());
@@ -463,7 +464,7 @@ fn parse_params(header: &[u8]) -> HashMap<String, String> {
 
 fn feature_value_supported(action: &str, key: &str, value: Option<&str>) -> bool {
     match (action, key, value) {
-        ("t" | "T", "f", Some("100")) => true,
+        ("t" | "T", "f", Some("24" | "32" | "100")) => true,
         ("t" | "T", "t", Some("d")) => true,
         ("t" | "T", "m", Some("0" | "1")) => true,
         ("T" | "p", "c" | "r", Some(value)) => value.parse::<u16>().is_ok_and(|v| v > 0),
@@ -497,9 +498,45 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     })
 }
 
+fn decode_payload(
+    format: &str,
+    params: &HashMap<String, String>,
+    data: &[u8],
+) -> Option<DecodedImage> {
+    if format == "100" {
+        return decode_png(data);
+    }
+    let width = params.get("s")?.parse::<u32>().ok()?;
+    let height = params.get("v")?.parse::<u32>().ok()?;
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if width == 0 || height == 0 || width > 2048 || height > 2048 || pixels > MAX_DECODED_PIXELS {
+        return None;
+    }
+    let channels = if format == "24" { 3usize } else { 4usize };
+    let expected = usize::try_from(pixels).ok()?.checked_mul(channels)?;
+    if data.len() != expected {
+        return None;
+    }
+    let rgba = if channels == 4 {
+        data.to_vec()
+    } else {
+        let mut rgba = Vec::with_capacity(usize::try_from(pixels).ok()?.checked_mul(4)?);
+        for rgb in data.chunks(3) {
+            rgba.extend_from_slice(rgb);
+            rgba.push(0xff);
+        }
+        rgba
+    };
+    Some(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::KittyGraphics;
+    use super::{KittyGraphics, decode_payload};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use std::io::Cursor;
@@ -573,5 +610,21 @@ mod tests {
         let replies = graphics.feed(&apc("m=0", &payload[split..]), 0, 0);
         assert_eq!(replies, b"\x1b_Gi=99;OK\x1b\\");
         assert!(graphics.images.contains_key(&99));
+    }
+
+    #[test]
+    fn raw_rgb_and_rgba_formats_decode_with_checked_dimensions() {
+        let params = super::parse_params(b"s=2,v=1");
+        let rgb = decode_payload("24", &params, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(rgb.rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+        let rgba = decode_payload("32", &params, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(rgba.rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(decode_payload("24", &params, &[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn raw_image_dimensions_are_bounded_before_allocation() {
+        let params = super::parse_params(b"s=4294967295,v=4294967295");
+        assert!(decode_payload("32", &params, &[]).is_none());
     }
 }

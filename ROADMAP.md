@@ -1,6 +1,6 @@
 # Rusmux roadmap
 
-RusmuX now has tabs, two-pane splits, persisted preferences and shell directories, a WGPU frame-presentation path with a software fallback, and a bounded Kitty direct-PNG subset with transmit/put/query replies. The WGPU path still receives a CPU-rasterized frame; these are development goals beyond that current hybrid design. Speed claims will be based on repeatable measurements against named terminal versions and workloads on the same hardware.
+RusmuX now has tabs, two-pane splits, persisted preferences and shell directories, a WGPU frame-presentation path with a software fallback, and a bounded Kitty direct PNG/RGB/RGBA subset with transmit/put/query replies. The WGPU path still receives a CPU-rasterized frame; these are development goals beyond that current hybrid design. Speed claims will be based on repeatable measurements against named terminal versions and workloads on the same hardware.
 
 ## Performance work
 

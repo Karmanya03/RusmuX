@@ -43,7 +43,7 @@ RusmuX 2.2.0 development expands terminal replies and VT coverage on top of 2.1.
 - Auto-detect the best shell for the machine: PowerShell 7, Windows PowerShell, then Command Prompt on Windows; `$SHELL`, the `/etc/passwd` login shell, then the platform default on Linux/macOS.
 - Launch allowlisted local developer/security checks from the quick-action palette (`Ctrl+Shift+P`) without typing command lines. Commands run through the detected shell, and platform-specific entries show the matching PowerShell or Unix command.
 - Present frames through WGPU when an adapter is available, with a software-surface fallback for VMs and older systems. The GPU handles packed-frame channel conversion and presentation; cell and glyph rasterization remains CPU-side.
-- Display direct PNG images through a bounded Kitty graphics subset: transmit/store (`a=t`), transmit/place (`a=T`), reuse (`a=p`), feature queries (`a=q`), image/placement acknowledgements, chunked transfers, and basic deletion.
+- Display direct PNG, RGB, and RGBA images through a bounded Kitty graphics subset: transmit/store (`a=t`), transmit/place (`a=T`), reuse (`a=p`), feature queries (`a=q`), image/placement acknowledgements, chunked transfers, and basic deletion.
 - Use the RusmuX logo as the app icon on the window, Linux launcher, and macOS app bundle.
 - Keep PTY output buffering bounded and give useful errors when startup or terminal I/O fails.
 - Reply to common DSR, DA, OSC color, DECRQM, and terminal size queries, including cursor, text grid, cell pixel and terminal pixel reports.
