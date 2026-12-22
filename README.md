@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Linux, macOS, and Windows">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-2.0.0-blue" alt="Version 2.0.0">
+    <img src="https://img.shields.io/badge/version-2.1.0-blue" alt="Version 2.1.0">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 2.0.0 includes Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 hyperlinks, font fallback and ligature shaping, a scrollback indicator, paste confirmation, accessibility, and Windows resource controls. It keeps split panes, a WGPU presentation path with GPU-side framebuffer channel conversion, and a bounded Kitty PNG subset. It remains a CPU-rasterized terminal, and no Kitty performance-parity claim is made: the project has not completed controlled, same-machine benchmarks against Kitty.
+RusmuX 2.1.0 adds a Kitty-style preferences panel for window and terminal options, a built-in cyber-security startup banner, and a security hardening pass. It keeps Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 hyperlinks, font fallback and ligature shaping, a scrollback indicator, paste confirmation, accessibility, and Windows resource controls. It also keeps split panes, a WGPU presentation path with GPU-side framebuffer channel conversion, and a bounded Kitty PNG subset. It remains a CPU-rasterized terminal, and no Kitty performance-parity claim is made: the project has not completed controlled, same-machine benchmarks against Kitty.
 
 ## What it can do
 
@@ -36,7 +36,8 @@ RusmuX 2.0.0 includes Windows support, workspace restore, scrollback search, com
 - Restore the last window's tab/split layout and custom tab names at startup; each restored pane starts a fresh shell.
 - Group OSC 133 shell-integration commands with their exit status and duration (`Ctrl+Shift+B` opens recent blocks).
 - Search saved local command/output excerpts (`Ctrl+Shift+H`); local history capture is opt-in in preferences.
-- Customize font size, scrollback limit, colors, and high-contrast rendering in the built-in preferences panel (`Ctrl+,`); preferences persist in a TOML file.
+- Customize the window and terminal in the built-in preferences panel (`Ctrl+,`): theme presets (Midnight, Matrix, Cyberpunk, Nord, Catppuccin, Dracula, Paper), font size, window padding, cursor shape, scrollbar visibility, background/foreground/accent colors, window decorations, remembered window size, copy-on-select, scrollback limit, startup banner, high contrast, and local history.
+- Show a built-in startup banner with a cyber-security look: operator name, machine name, platform, detected shell, time-aware greeting, a security tip, and randomly selected ASCII art with a fresh glyph strip each launch. The banner reads only allowlisted local identity values and never prints environment dumps, paths, tokens, or history; press any key or click to dismiss it.
 - On Windows, opt in to efficiency mode to apply Windows execution-speed throttling to inactive RusmuX shell processes; active shells are restored to normal scheduling. Preferences also provide an explicit working-set trim action for inactive shells, and `Ctrl+Shift+R` opens startup and direct-child working-set measurements. In that panel, select a background shell and press `P` to pause/resume its output; resuming it by focusing the tab or pane is automatic.
 - Auto-detect the best shell for the machine: PowerShell 7, Windows PowerShell, then Command Prompt on Windows; `$SHELL`, the `/etc/passwd` login shell, then the platform default on Linux/macOS.
 - Launch allowlisted local developer/security checks from the quick-action palette (`Ctrl+Shift+P`) without typing command lines. Commands run through the detected shell, and platform-specific entries show the matching PowerShell or Unix command.
@@ -62,7 +63,7 @@ RusmuX is still filling out pane, rendering, and image-protocol support. See [cu
 | `Ctrl+Click` / `Command+Click` | Open an OSC 8 HTTP(S) hyperlink in the system handler |
 | `Alt+Left` / `Alt+Right` | Focus left or right split pane |
 | `Ctrl+Shift+N` | Open a separate RusmuX window |
-| `Ctrl+,` | Appearance and preferences |
+| `Ctrl+,` | Preferences: appearance, window, and terminal options |
 | `Ctrl+Shift+P` | Quick action palette |
 | `Ctrl+Shift+R` | Windows: resource budget panel (`P` pauses/resumes selected background output) |
 
@@ -75,7 +76,7 @@ On macOS, the Command key works in place of Ctrl for these shortcuts. The quick-
 
 The graphics path tries WGPU first and falls back to a software window surface when no usable GPU adapter is available. Set `RUSMUX_RENDERER=software` to force the fallback, or `RUSMUX_RENDERER=gpu` to require WGPU (startup returns an error if it cannot initialize). In WGPU mode, the app copies packed CPU pixels directly and uses a cached shader for channel conversion and presentation; terminal cells, glyphs, and Kitty images are still rasterized on the CPU.
 
-The appearance panel changes font size and color settings immediately and saves them to `~/.config/rusmux/config.toml` (or `$XDG_CONFIG_HOME/rusmux/config.toml`; macOS uses `~/Library/Application Support/Rusmux/config.toml`; Windows uses `%APPDATA%\RusmuX\config.toml`). The scrollback limit applies to new tabs and the next launch; existing parsers keep the limit they started with. You can edit the TOML file directly for custom hex colors.
+The preferences panel changes settings immediately and saves them to `~/.config/rusmux/config.toml` (or `$XDG_CONFIG_HOME/rusmux/config.toml`; macOS uses `~/Library/Application Support/Rusmux/config.toml`; Windows uses `%APPDATA%\RusmuX\config.toml`). It is grouped into Appearance, Window, Terminal, and Performance sections. Window decorations can be turned off for a frameless window; drag the empty tab-bar area to move it. Remembered window size is saved on close. The scrollback limit applies to new tabs and the next launch; existing parsers keep the limit they started with. You can edit the TOML file directly for custom hex colors. On Unix, preference, workspace, and history files are created owner-only (0600) in an owner-only folder when RusmuX creates it, and symbolic links are refused.
 High-contrast mode uses a black background, white text, yellow links/accents, and overrides terminal-provided foreground/background colors. On Windows, the system high-contrast setting enables it automatically; it can also be toggled manually in preferences. AccessKit exposes tab names and the active terminal pane(s)' visible text to screen readers; screen-reader activation can select a tab. Terminal text is read-only, and the accessibility tree does not yet include modal panels or off-screen scrollback.
 
 The last workspace layout is stored separately in `workspace.toml` beside the preferences. RusmuX restores tab names, split panes, and the active tab/pane, but it does not restore running processes, command history, working directories, or scrollback. Launching RusmuX with command arguments skips workspace restore and does not overwrite the saved layout.
@@ -84,11 +85,11 @@ The last workspace layout is stored separately in `workspace.toml` beside the pr
 
 ### Install a release binary (recommended)
 
-The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 2.0.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
+The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 2.1.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
 
 ```sh
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.0.0/scripts/install-release.sh \
+  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.1.0/scripts/install-release.sh \
   -o install-rusmux.sh
 less install-rusmux.sh
 sh install-rusmux.sh

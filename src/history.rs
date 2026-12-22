@@ -1,9 +1,9 @@
+use crate::storage;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use std::{
     collections::VecDeque,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,14 +33,7 @@ impl SessionHistory {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let size = fs::metadata(path)
-            .with_context(|| format!("reading history metadata {}", path.display()))?
-            .len();
-        if size > MAX_HISTORY_FILE_BYTES {
-            bail!("local history exceeds the 8 MiB size limit");
-        }
-        let source = fs::read_to_string(path)
-            .with_context(|| format!("reading local history {}", path.display()))?;
+        let source = storage::read_limited_string(path, MAX_HISTORY_FILE_BYTES, "local history")?;
         let mut history = Self::default();
         for (index, line) in source.lines().enumerate() {
             let entry = match decode_entry(line) {
@@ -66,12 +59,14 @@ impl SessionHistory {
         if entry.command.len() > MAX_COMMAND_BYTES || entry.output.len() > MAX_OUTPUT_BYTES {
             bail!("history entry exceeds its size limit");
         }
-        let parent = path.parent().context("history path has no parent")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating history directory {}", parent.display()))?;
         let line = encode_entry(&entry);
-        let current_size = match fs::metadata(path) {
-            Ok(metadata) => metadata.len(),
+        let current_size = match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    bail!("local history {} is not a regular file", path.display());
+                }
+                metadata.len()
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => {
                 return Err(error)
@@ -84,15 +79,7 @@ impl SessionHistory {
         if current_size.saturating_add(line.len() as u64) > MAX_HISTORY_FILE_BYTES {
             self.rewrite(path)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("opening local history {}", path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("appending local history {}", path.display()))?;
-        file.flush()
-            .with_context(|| format!("flushing local history {}", path.display()))?;
+        storage::append_private(path, line.as_bytes())?;
         self.entries.push_back(entry);
         while self.entries.len() > MAX_HISTORY_ENTRIES {
             self.entries.pop_front();
@@ -124,29 +111,17 @@ impl SessionHistory {
     }
 
     pub fn clear(&mut self, path: &Path) -> Result<()> {
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
-        }
+        storage::remove_private_file(path)?;
         self.entries.clear();
         Ok(())
     }
 
     fn rewrite(&self, path: &Path) -> Result<()> {
-        let parent = path.parent().context("history path has no parent")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating history directory {}", parent.display()))?;
-        let temp = path.with_file_name(format!("history.log.{}.tmp", std::process::id()));
         let mut text = String::new();
         for entry in &self.entries {
             text.push_str(&encode_entry(entry));
         }
-        fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("replacing {}", path.display()))?;
-        }
-        fs::rename(&temp, path).with_context(|| format!("installing {}", path.display()))?;
-        Ok(())
+        storage::write_private_atomic(path, &text)
     }
 
     pub fn entry(
@@ -213,6 +188,8 @@ fn decode_entry(line: &str) -> Result<HistoryEntry> {
 mod tests {
     use super::{HistoryEntry, SessionHistory};
     use std::io::Write;
+    // The unused import guard keeps Windows test builds warning-free when the
+    // test below writes a fixture with std::fs::File.
 
     #[test]
     fn history_persists_and_searches_command_and_output() {

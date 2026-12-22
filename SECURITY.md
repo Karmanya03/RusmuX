@@ -10,6 +10,18 @@ Experimental Windows archives and setup executables are not Authenticode-signed.
 
 The release workflow is configured to publish CycloneDX SBOMs and create GitHub Sigstore attestations for build provenance and SBOMs. Existing 1.2.0 release assets predate this workflow. Future attestations are verifiable with `gh attestation verify <asset> --repo Karmanya03/RusmuX`, but they do not provide Authenticode signing, macOS notarization, or detached Linux signatures.
 
+## 2.1.0 security review (2026-12-22)
+
+A focused review of RusmuX 2.1.0 checked local file handling, terminal input and output paths, hyperlink opening, Kitty graphics parsing, process controls, and configuration parsing. Fixed findings:
+
+- Local preference, workspace, and history files used default umask permissions, which on Unix commonly allow group or other users to read them. History can contain command text and output excerpts. Files are now created owner-only (0600) inside a 0700 directory when RusmuX creates it; atomic writes use uniquely named temporary files opened with `create_new`, and reads or appends refuse symbolic links.
+- Preference and workspace reads had no size limit. Limits are now 64 KiB for preferences and 128 KiB for the workspace; history keeps its 8 MiB limit.
+- Paste forwarded terminal control bytes except NUL. An untrusted clipboard could place ESC, C1, or bidi control characters into the PTY. Paste now strips C0/C1 controls and bidi overrides while keeping CR, LF, and TAB, and still confirms multi-line pastes.
+- OSC 8 link validation ran only when parsing output. Opening a link now validates it again: HTTP(S) only, at most 2048 bytes, no control characters or whitespace.
+- Settings validation now also bounds window padding and remembered window dimensions. Older preference files load with safe defaults.
+
+The banner reads only allowlisted local identity values (`USERNAME`, `USER`, `LOGNAME`, `COMPUTERNAME`, `HOSTNAME`), keeps short printable ASCII identity characters, and prints no environment dump, paths, tokens, or history. Residual risks: configuration and history files are not encrypted; a local process running with the same user rights can still read files that user owns. Release packages remain unsigned. `cargo audit` should be rerun after the dependency update in 2.1.0.
+
 ## Audit snapshot
 
 The audit on 2026-12-14 ran `cargo audit` against the then checked-in 1.2.0 lockfile (334 resolved crate dependencies, including the WGPU backend). The 2.0.0 lockfile adds accessibility and shaping dependencies; rerun `cargo audit` before tagging a release. It reported **no known vulnerable advisories** and one informational unmaintained-dependency warning:
@@ -41,11 +53,12 @@ Review any new `cargo audit` result rather than adding an ignore entry without d
 - Terminal sequences from child programs can alter the emulated screen and window title. OSC clipboard read/write requests are not implemented.
 - Release builds use unwinding rather than abort-on-panic. Panics while parsing a PTY output chunk are caught at that boundary, the affected shell is terminated, and the pane reports the failure instead of taking down the entire application.
 - OSC 8 hyperlinks are limited to bounded, validated HTTP(S) URLs and open only after an explicit Ctrl/Command-click through the system URL handler.
-- Workspace restoration stores only tab names, split presence, and active selection in `workspace.toml`; it does not persist commands, environment values, working directories, shell history, or scrollback.
+- Workspace restoration stores only tab names, split presence, and active selection in `workspace.toml`; it does not persist commands, environment values, working directories, shell history, or scrollback. Workspace files are size-limited and written owner-only on Unix.
+- The startup banner shows a sanitized username, machine name, platform, detected shell, time-aware greeting, security tip, and local ASCII art. It makes no network requests and reads no files outside allowlisted environment variables.
 - OSC 133 command blocks retain at most 512 command strings and status/duration records in memory per pane. RusmuX does not install shell hooks or persist this command data.
 - Child processes can emit OSC 133 directly and thereby forge displayed command metadata; treat command-block labels as terminal output, not a trusted audit log.
 - High-contrast rendering is a user-selected visual preference, follows the Windows system high-contrast setting, and overrides colors reported by terminal programs. The AccessKit tree exposes tab labels and visible text from the active terminal pane(s), and screen-reader tab activation is supported. Terminal text is read-only; modal panels and off-screen scrollback are not exposed.
-- Local command history is disabled by default. When enabled it stores at most 2,000 command/status/duration records and up to 512 bytes of output excerpt per command in the user's config directory; it is unencrypted and can be cleared from the search panel.
-- Clipboard paste sends selected clipboard text to the active shell. Multi-line pastes require confirmation and show a sanitized first-line preview; single-line pastes are sent immediately. Treat pasted commands and clipboard contents as untrusted.
+- Local command history is disabled by default. When enabled it stores at most 2,000 command/status/duration records and up to 512 bytes of output excerpt per command in an owner-only file in the user's config directory on Unix; it is unencrypted and can be cleared from the search panel.
+- Clipboard paste sends selected clipboard text to the active shell after stripping terminal control characters (CR, LF, and TAB stay). Multi-line pastes require confirmation and show a sanitized first-line preview; single-line pastes are sent immediately. Treat pasted commands and clipboard contents as untrusted.
 - Linux installation is per-user by default. Explicit `--set-default` behavior uses `sudo` to add `/usr/local/bin/rusmux` and change the `x-terminal-emulator` alternatives group. Review downloaded bootstrap scripts before running them. Release checksums detect accidental corruption but do not authenticate the publisher.
 - Bounded weekly/manual `cargo-fuzz` targets now cover the VT parser and Kitty APC graphics state machine, with small checked-in seed corpora and dictionaries. No sustained fuzzing campaign, sanitizer run, formal verification, or independent third-party penetration test has been completed. This snapshot is not a security certification.

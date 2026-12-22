@@ -1,6 +1,87 @@
+use crate::storage;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
+
+pub const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
+
+pub struct ThemePreset {
+    pub name: &'static str,
+    pub background: &'static str,
+    pub foreground: &'static str,
+    pub accent: &'static str,
+}
+
+pub const THEMES: &[ThemePreset] = &[
+    ThemePreset {
+        name: "Midnight",
+        background: "#101118",
+        foreground: "#D9DCE5",
+        accent: "#89B4FA",
+    },
+    ThemePreset {
+        name: "Matrix",
+        background: "#07110B",
+        foreground: "#B7FFB0",
+        accent: "#39FF88",
+    },
+    ThemePreset {
+        name: "Cyberpunk",
+        background: "#0D0B1F",
+        foreground: "#E6E6FF",
+        accent: "#FF2E97",
+    },
+    ThemePreset {
+        name: "Nord",
+        background: "#2E3440",
+        foreground: "#D8DEE9",
+        accent: "#88C0D0",
+    },
+    ThemePreset {
+        name: "Catppuccin",
+        background: "#1E1E2E",
+        foreground: "#CDD6F4",
+        accent: "#CBA6F7",
+    },
+    ThemePreset {
+        name: "Dracula",
+        background: "#282A36",
+        foreground: "#F8F8F2",
+        accent: "#BD93F9",
+    },
+    ThemePreset {
+        name: "Paper",
+        background: "#FAFAFA",
+        foreground: "#1F2430",
+        accent: "#0E7490",
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl CursorShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::Bar => "Bar",
+            Self::Underline => "Underline",
+        }
+    }
+
+    pub fn shifted(self, direction: i8) -> Self {
+        let order = [Self::Block, Self::Bar, Self::Underline];
+        let current = order.iter().position(|shape| *shape == self).unwrap_or(0) as i32;
+        let next = (current + i32::from(direction)).rem_euclid(order.len() as i32) as usize;
+        order[next]
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -13,6 +94,15 @@ pub struct Settings {
     pub high_contrast: bool,
     pub local_history_enabled: bool,
     pub efficiency_mode: bool,
+    pub window_padding: u8,
+    pub window_decorations: bool,
+    pub remember_window_size: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub cursor_shape: CursorShape,
+    pub show_scrollbar: bool,
+    pub copy_on_select: bool,
+    pub startup_banner: bool,
 }
 
 impl Default for Settings {
@@ -26,6 +116,15 @@ impl Default for Settings {
             high_contrast: false,
             local_history_enabled: false,
             efficiency_mode: false,
+            window_padding: 18,
+            window_decorations: true,
+            remember_window_size: true,
+            window_width: 1024,
+            window_height: 700,
+            cursor_shape: CursorShape::Block,
+            show_scrollbar: true,
+            copy_on_select: false,
+            startup_banner: true,
         }
     }
 }
@@ -35,8 +134,7 @@ impl Settings {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let source = fs::read_to_string(path)
-            .with_context(|| format!("reading preferences file {}", path.display()))?;
+        let source = storage::read_limited_string(path, MAX_PREFERENCES_BYTES, "preferences file")?;
         let settings: Self = toml::from_str(&source)
             .with_context(|| format!("parsing preferences file {}", path.display()))?;
         settings.validate()?;
@@ -45,18 +143,8 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        let parent = path.parent().context("preferences path has no parent")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating preferences directory {}", parent.display()))?;
         let text = toml::to_string_pretty(self).context("serializing preferences")?;
-        let temp = path.with_file_name(format!("config.toml.{}.tmp", std::process::id()));
-        fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("replacing {}", path.display()))?;
-        }
-        fs::rename(&temp, path).with_context(|| format!("installing {}", path.display()))?;
-        Ok(())
+        storage::write_private_atomic(path, &text)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -65,6 +153,13 @@ impl Settings {
         }
         if !(1_000..=100_000).contains(&self.scrollback) {
             bail!("scrollback must be between 1000 and 100000 lines");
+        }
+        if self.window_padding > 24 {
+            bail!("window_padding must be between 0 and 24 pixels");
+        }
+        if !(480..=7680).contains(&self.window_width) || !(320..=4320).contains(&self.window_height)
+        {
+            bail!("saved window size is outside the supported range");
         }
         for (name, value) in [
             ("background", &self.background),
@@ -85,6 +180,27 @@ impl Settings {
             parse_color(&self.foreground).unwrap_or(0x00D9_DCE5),
             parse_color(&self.accent).unwrap_or(0x0089_B4FA),
         )
+    }
+
+    pub fn theme_index(&self) -> Option<usize> {
+        THEMES.iter().position(|theme| {
+            self.background == theme.background
+                && self.foreground == theme.foreground
+                && self.accent == theme.accent
+        })
+    }
+
+    pub fn theme_name(&self) -> &'static str {
+        self.theme_index()
+            .map(|index| THEMES[index].name)
+            .unwrap_or("Custom")
+    }
+
+    pub fn apply_theme(&mut self, index: usize) {
+        let theme = &THEMES[index % THEMES.len()];
+        self.background = theme.background.into();
+        self.foreground = theme.foreground.into();
+        self.accent = theme.accent.into();
     }
 }
 
@@ -135,7 +251,7 @@ pub fn parse_color(value: &str) -> Result<u32> {
 mod tests {
     #[cfg(windows)]
     use super::config_path;
-    use super::{Settings, parse_color};
+    use super::{CursorShape, Settings, THEMES, parse_color};
 
     #[test]
     fn parses_colors_and_rejects_invalid_input() {
@@ -148,6 +264,21 @@ mod tests {
         let mut settings = Settings::default();
         assert!(settings.validate().is_ok());
         settings.font_size = 9;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn validates_window_options() {
+        let mut settings = Settings {
+            window_padding: 25,
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_err());
+        settings.window_padding = 24;
+        settings.window_width = 100;
+        assert!(settings.validate().is_err());
+        settings.window_width = 1024;
+        settings.window_height = 9000;
         assert!(settings.validate().is_err());
     }
 
@@ -168,16 +299,21 @@ mod tests {
     fn round_trips_preferences() {
         let path =
             std::env::temp_dir().join(format!("rusmux-settings-{}.toml", std::process::id()));
-        let settings = Settings {
+        let mut settings = Settings {
             font_size: 18,
             scrollback: 20_000,
-            background: "#101118".into(),
-            foreground: "#D9DCE5".into(),
-            accent: "#89B4FA".into(),
             high_contrast: true,
             local_history_enabled: true,
             efficiency_mode: true,
+            window_padding: 20,
+            window_decorations: false,
+            copy_on_select: true,
+            startup_banner: false,
+            cursor_shape: CursorShape::Bar,
+            ..Settings::default()
         };
+        let custom = "#010203".to_owned();
+        settings.background = custom.clone();
         settings.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.font_size, settings.font_size);
@@ -185,11 +321,17 @@ mod tests {
         assert_eq!(loaded.efficiency_mode, settings.efficiency_mode);
         assert_eq!(loaded.high_contrast, settings.high_contrast);
         assert_eq!(loaded.local_history_enabled, settings.local_history_enabled);
+        assert_eq!(loaded.window_padding, 20);
+        assert!(!loaded.window_decorations);
+        assert!(loaded.copy_on_select);
+        assert!(!loaded.startup_banner);
+        assert_eq!(loaded.cursor_shape, CursorShape::Bar);
+        assert_eq!(loaded.background, custom);
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn older_preferences_default_efficiency_mode_to_off() {
+    fn older_preferences_default_new_window_options() {
         let path = std::env::temp_dir().join(format!(
             "rusmux-settings-legacy-{}.toml",
             std::process::id()
@@ -199,7 +341,30 @@ mod tests {
         assert!(!loaded.efficiency_mode);
         assert!(!loaded.high_contrast);
         assert!(!loaded.local_history_enabled);
+        assert_eq!(loaded.window_padding, 18);
+        assert!(loaded.window_decorations);
+        assert!(loaded.remember_window_size);
+        assert_eq!(loaded.cursor_shape, CursorShape::Block);
+        assert!(loaded.show_scrollbar);
+        assert!(!loaded.copy_on_select);
+        assert!(loaded.startup_banner);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn themes_cycle_and_name_custom_colors() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.theme_name(), "Midnight");
+        for (index, theme) in THEMES.iter().enumerate() {
+            settings.apply_theme(index);
+            assert_eq!(settings.theme_name(), theme.name);
+            assert_eq!(settings.theme_index(), Some(index));
+        }
+        settings.background = "#000001".into();
+        assert_eq!(settings.theme_name(), "Custom");
+        assert_eq!(settings.theme_index(), None);
+        assert_eq!(CursorShape::Block.shifted(1), CursorShape::Bar);
+        assert_eq!(CursorShape::Block.shifted(-1), CursorShape::Underline);
     }
 
     #[cfg(windows)]
