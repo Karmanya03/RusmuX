@@ -4,9 +4,9 @@ RusmuX now has tabs, two-pane splits, persisted preferences and shell directorie
 
 ## Performance work
 
-Windows builds provide opt-in execution-speed throttling, explicit manual working-set trimming, a resource panel with startup-to-first-frame time and per-pane direct-child working-set measurements, and background output pause/resume through bounded PTY backpressure. All platforms also support opt-in rolling frame timing with `RUSMUX_PROFILE_RENDER=1`. These diagnostics do not yet measure input-to-visible latency or provide an apples-to-apples Kitty benchmark. Automatic timed trimming remains future work.
+Windows builds provide opt-in execution-speed throttling, explicit manual working-set trimming, a resource panel with startup-to-first-frame time and per-pane direct-child working-set measurements, and background output pause/resume through bounded PTY backpressure. All platforms also support opt-in rolling frame timing with `RUSMUX_PROFILE_RENDER=1` and deterministic stream, Unicode, color, and prompt workloads in `scripts/bench/render-workload.py`. These diagnostics do not yet measure input-to-visible latency or provide an apples-to-apples Kitty benchmark. Automatic timed trimming remains future work.
 
-1. Add reproducible workloads for sustained PTY output, large scrollback, Unicode text, and many small prompt updates. Record input-to-visible latency, throughput, frame time, and memory.
+1. Record input-to-visible latency, throughput, frame time, and memory on the reproducible workloads, then compare the same runs with named Kitty versions on the same hardware.
 2. Profile parsing, glyph rasterization, cell painting, and surface presentation separately before choosing optimizations.
 3. Track changed screen cells and redraw only affected regions, including cursor, selection, and scrollback invalidation.
 4. Replace full-frame CPU rasterization with changed-cell GPU rectangle and glyph-atlas batches. Preserve CPU presentation as a fallback and keep PTY/shell operation independent from graphics initialization.
