@@ -6,6 +6,7 @@ const MAX_APC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DECODED_PIXELS: u64 = 1024 * 1024;
 const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLACEMENTS: usize = 128;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct DecodedImage {
@@ -61,7 +62,8 @@ impl KittyGraphics {
     /// Collect Kitty APC graphics sequences from PTY output without changing
     /// the normal VT parser's byte stream. Only bounded, direct PNG transfers
     /// are decoded; file and shared-memory paths are intentionally unsupported.
-    pub fn feed(&mut self, bytes: &[u8], cursor_col: u16, cursor_row: u16) {
+    pub fn feed(&mut self, bytes: &[u8], cursor_col: u16, cursor_row: u16) -> Vec<u8> {
+        let mut replies = Vec::new();
         for &byte in bytes {
             match self.scan {
                 ScanState::Ground => {
@@ -99,7 +101,10 @@ impl KittyGraphics {
                     b'\\' => {
                         if !self.overflow {
                             let apc = std::mem::take(&mut self.apc);
-                            self.handle_apc(&apc, cursor_col, cursor_row);
+                            let response = self.handle_apc(&apc, cursor_col, cursor_row);
+                            if replies.len().saturating_add(response.len()) <= MAX_REPLY_BYTES {
+                                replies.extend_from_slice(&response);
+                            }
                         }
                         self.overflow = false;
                         self.scan = ScanState::Ground;
@@ -136,6 +141,7 @@ impl KittyGraphics {
                 }
             }
         }
+        replies
     }
 
     fn push_apc(&mut self, byte: u8) {
@@ -148,9 +154,9 @@ impl KittyGraphics {
         }
     }
 
-    fn handle_apc(&mut self, apc: &[u8], col: u16, row: u16) {
+    fn handle_apc(&mut self, apc: &[u8], col: u16, row: u16) -> Vec<u8> {
         let Some((&b'G', remainder)) = apc.split_first() else {
-            return;
+            return Vec::new();
         };
         let (header, payload) =
             if let Some(separator) = remainder.iter().position(|byte| *byte == b';') {
@@ -168,43 +174,49 @@ impl KittyGraphics {
         if let Some(pending) = &mut self.pending {
             if append_bounded(&mut pending.payload, payload).is_err() {
                 self.pending = None;
-                return;
+                return Vec::new();
             }
             if more == 0
                 && let Some(transfer) = self.pending.take()
             {
-                self.finish_transfer(&transfer.header, &transfer.payload, col, row);
+                return self.finish_transfer(&transfer.header, &transfer.payload, col, row);
             }
-            return;
+            return Vec::new();
         }
 
         if more != 0 {
             if payload.len() > MAX_APC_BYTES {
-                return;
+                return Vec::new();
             }
             self.pending = Some(PendingTransfer {
                 header: header.to_vec(),
                 payload: payload.to_vec(),
             });
-            return;
+            return Vec::new();
         }
 
-        self.execute(&params, payload, col, row);
+        self.execute(&params, payload, col, row)
     }
 
-    fn finish_transfer(&mut self, header: &[u8], payload: &[u8], col: u16, row: u16) {
+    fn finish_transfer(&mut self, header: &[u8], payload: &[u8], col: u16, row: u16) -> Vec<u8> {
         let params = parse_params(header);
-        self.execute(&params, payload, col, row);
+        self.execute(&params, payload, col, row)
     }
 
-    fn execute(&mut self, params: &HashMap<String, String>, payload: &[u8], col: u16, row: u16) {
-        match params.get("a").map(String::as_str).unwrap_or("T") {
-            "T" => {
-                if params.get("f").is_some_and(|format| format != "100")
+    fn execute(
+        &mut self,
+        params: &HashMap<String, String>,
+        payload: &[u8],
+        col: u16,
+        row: u16,
+    ) -> Vec<u8> {
+        match params.get("a").map(String::as_str).unwrap_or("t") {
+            "t" | "T" => {
+                if params.get("f").map(String::as_str) != Some("100")
                     || params.get("t").is_some_and(|medium| medium != "d")
-                    || params.get("o").is_some()
+                    || params.contains_key("o")
                 {
-                    return;
+                    return self.reply_error(params, "EINVAL");
                 }
                 let mut encoded = Vec::with_capacity(payload.len());
                 encoded.extend(
@@ -214,29 +226,99 @@ impl KittyGraphics {
                         .filter(|byte| !byte.is_ascii_whitespace()),
                 );
                 let Ok(png) = STANDARD.decode(encoded) else {
-                    return;
+                    return self.reply_error(params, "EINVAL");
                 };
                 let Some(image) = decode_png(&png) else {
-                    return;
+                    return self.reply_error(params, "EINVAL");
                 };
-                let id = params
-                    .get("i")
-                    .and_then(|value| value.parse::<u32>().ok())
+                let requested_id = params.get("i").and_then(|value| value.parse::<u32>().ok());
+                if params.get("a").is_some_and(|action| action == "t") {
+                    let Some(id) = requested_id.filter(|id| *id != 0) else {
+                        return self.reply_error(params, "EINVAL");
+                    };
+                    let image = Arc::new(image);
+                    self.store_image(id, image);
+                    return self.reply_ok(params, Some(id));
+                }
+                let id = requested_id
                     .filter(|id| *id != 0)
                     .unwrap_or_else(|| self.next_id());
                 let image = Arc::new(image);
                 self.store_image(id, image.clone());
                 self.place_new(image, params, col, row);
+                self.reply_ok(params, requested_id.filter(|id| *id != 0))
             }
             "p" => {
                 let Some(id) = params.get("i").and_then(|value| value.parse::<u32>().ok()) else {
-                    return;
+                    return self.reply_error(params, "EINVAL");
                 };
-                self.add_placement_from_cache(id, params, col, row);
+                if !self.add_placement_from_cache(id, params, col, row) {
+                    return self.reply_error(params, "ENOENT");
+                }
+                self.reply_ok(params, Some(id))
             }
-            "d" => self.delete(params),
-            _ => {}
+            "d" => {
+                self.delete(params);
+                Vec::new()
+            }
+            "q" => self.query(params, payload),
+            _ => self.reply_error(params, "EINVAL"),
         }
+    }
+
+    fn query(&self, params: &HashMap<String, String>, _payload: &[u8]) -> Vec<u8> {
+        if params.get("q").is_some_and(|quiet| quiet == "1") {
+            return Vec::new();
+        }
+        let Some(id) = params
+            .get("i")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|id| *id != 0)
+        else {
+            return Vec::new();
+        };
+        if let Some(action) = params.get("e") {
+            let mut fields = format!("i={id}");
+            if matches!(action.as_str(), "t" | "T" | "p" | "d") {
+                fields.push_str(&format!(",e={action}"));
+                for key in ["f", "t", "m", "c", "r", "p", "C", "d"] {
+                    if feature_value_supported(action, key, params.get(key).map(String::as_str)) {
+                        fields.push_str(&format!(",{key}={}", params[key]));
+                    }
+                }
+            }
+            return format!("\x1b_G{fields};OK\x1b\\").into_bytes();
+        }
+        self.reply_ok(params, Some(id))
+    }
+
+    fn reply_ok(&self, params: &HashMap<String, String>, id: Option<u32>) -> Vec<u8> {
+        if params.get("q").is_some_and(|quiet| quiet == "1") {
+            return Vec::new();
+        }
+        let Some(id) = id else {
+            return Vec::new();
+        };
+        let placement = params
+            .get("p")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value != 0);
+        let placement = placement.map_or_else(String::new, |placement| format!(",p={placement}"));
+        format!("\x1b_Gi={id}{placement};OK\x1b\\").into_bytes()
+    }
+
+    fn reply_error(&self, params: &HashMap<String, String>, code: &str) -> Vec<u8> {
+        if params.get("q").is_some_and(|quiet| quiet == "2") {
+            return Vec::new();
+        }
+        let Some(id) = params
+            .get("i")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|id| *id != 0)
+        else {
+            return Vec::new();
+        };
+        format!("\x1b_Gi={id};{code}\x1b\\").into_bytes()
     }
 
     fn next_id(&mut self) -> u32 {
@@ -289,11 +371,12 @@ impl KittyGraphics {
         params: &HashMap<String, String>,
         col: u16,
         row: u16,
-    ) {
+    ) -> bool {
         let Some(image) = self.images.get(&id).cloned() else {
-            return;
+            return false;
         };
         self.add_placement_inner(image, params, col, row);
+        true
     }
 
     fn add_placement_inner(
@@ -378,6 +461,19 @@ fn parse_params(header: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
+fn feature_value_supported(action: &str, key: &str, value: Option<&str>) -> bool {
+    match (action, key, value) {
+        ("t" | "T", "f", Some("100")) => true,
+        ("t" | "T", "t", Some("d")) => true,
+        ("t" | "T", "m", Some("0" | "1")) => true,
+        ("T" | "p", "c" | "r", Some(value)) => value.parse::<u16>().is_ok_and(|v| v > 0),
+        ("T" | "p", "p", Some(value)) => value.parse::<u32>().is_ok_and(|v| v > 0),
+        ("p", "C", Some("1")) => true,
+        ("d", "d", Some("a" | "A" | "i" | "I")) => true,
+        _ => false,
+    }
+}
+
 fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     if data.is_empty() || data.len() > MAX_APC_BYTES {
         return None;
@@ -399,4 +495,83 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         height,
         rgba: image.into_rgba8().into_raw(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KittyGraphics;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    use std::io::Cursor;
+
+    fn png_payload() -> String {
+        let image = RgbaImage::from_raw(1, 1, vec![0x12, 0x34, 0x56, 0xff]).unwrap();
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        STANDARD.encode(encoded.into_inner())
+    }
+
+    fn apc(header: &str, payload: &str) -> Vec<u8> {
+        format!("\x1b_G{header};{payload}\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn transmit_only_stores_png_and_acknowledges_its_id() {
+        let mut graphics = KittyGraphics::default();
+        let replies = graphics.feed(&apc("a=t,f=100,i=42", &png_payload()), 3, 2);
+        assert_eq!(replies, b"\x1b_Gi=42;OK\x1b\\");
+        assert!(graphics.placements().is_empty());
+        assert!(graphics.images.contains_key(&42));
+    }
+
+    #[test]
+    fn put_places_cached_image_and_replaces_matching_placement_id() {
+        let mut graphics = KittyGraphics::default();
+        let payload = png_payload();
+        graphics.feed(&apc("a=t,f=100,i=42", &payload), 0, 0);
+        let replies = graphics.feed(&apc("a=p,i=42,p=9,c=2,r=3", ""), 4, 5);
+        assert_eq!(replies, b"\x1b_Gi=42,p=9;OK\x1b\\");
+        assert_eq!(graphics.placements().len(), 1);
+        assert_eq!(graphics.placements()[0].col, 4);
+        assert_eq!(graphics.placements()[0].row, 5);
+        assert_eq!(graphics.placements()[0].columns, Some(2));
+        assert_eq!(graphics.placements()[0].rows, Some(3));
+    }
+
+    #[test]
+    fn graphics_query_reports_only_supported_features() {
+        let mut graphics = KittyGraphics::default();
+        let query = apc("a=q,i=7,e=T,c=2,x=1", "");
+        assert_eq!(graphics.feed(&query, 0, 0), b"\x1b_Gi=7,e=T,c=2;OK\x1b\\");
+        assert!(graphics.images.is_empty());
+    }
+
+    #[test]
+    fn graphics_reply_suppression_follows_kitty_quiet_modes() {
+        let mut graphics = KittyGraphics::default();
+        assert!(
+            graphics
+                .feed(&apc("a=t,f=100,i=42,q=1", &png_payload()), 0, 0)
+                .is_empty()
+        );
+        let missing = graphics.feed(&apc("a=p,i=43,q=2", ""), 0, 0);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn chunked_transmission_uses_first_header_and_replies_after_final_chunk() {
+        let mut graphics = KittyGraphics::default();
+        let payload = png_payload();
+        let split = payload.len() / 2;
+        assert!(
+            graphics
+                .feed(&apc("a=t,f=100,i=99,m=1", &payload[..split]), 0, 0)
+                .is_empty()
+        );
+        let replies = graphics.feed(&apc("m=0", &payload[split..]), 0, 0);
+        assert_eq!(replies, b"\x1b_Gi=99;OK\x1b\\");
+        assert!(graphics.images.contains_key(&99));
+    }
 }

@@ -2055,7 +2055,15 @@ fn drain_pane_output(
                     terminal.modes.process(&bytes);
                     terminal.parser.process(&bytes);
                     let (row, col) = terminal.parser.screen().cursor_position();
-                    terminal.graphics.feed(&bytes, col, row);
+                    let replies = terminal.graphics.feed(&bytes, col, row);
+                    if !replies.is_empty()
+                        && let Err(err) = terminal
+                            .writer
+                            .write_all(&replies)
+                            .and_then(|_| terminal.writer.flush())
+                    {
+                        eprintln!("rusmux: Kitty graphics protocol reply failed: {err}");
+                    }
                 }));
                 if result.is_err() {
                     terminal.parser_failed = true;
