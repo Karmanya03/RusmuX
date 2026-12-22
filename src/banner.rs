@@ -258,9 +258,9 @@ pub fn local_hour() -> u32 {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
-        let mut timestamp = seconds as libc::time_t;
+        let timestamp = seconds as libc::time_t;
         let mut local: libc::tm = unsafe { std::mem::zeroed() };
-        if unsafe { libc::localtime_r(&mut timestamp, &mut local) }.is_null() {
+        if unsafe { libc::localtime_r(&timestamp, &mut local) }.is_null() {
             ((seconds / 3_600) % 24) as u32
         } else {
             local.tm_hour.clamp(0, 23) as u32
