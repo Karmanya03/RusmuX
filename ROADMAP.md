@@ -4,6 +4,8 @@ RusmuX now has tabs, two-pane splits, persisted preferences, a WGPU frame-presen
 
 ## Performance work
 
+Windows builds provide opt-in execution-speed throttling, explicit manual working-set trimming, a resource panel with startup-to-first-frame time and per-pane direct-child working-set measurements, and background output pause/resume through bounded PTY backpressure. This does not suspend child computation that is not writing to the PTY. Automatic timed trimming remains future work.
+
 1. Add reproducible workloads for sustained PTY output, large scrollback, Unicode text, and many small prompt updates. Record input-to-visible latency, throughput, frame time, and memory.
 2. Profile parsing, glyph rasterization, cell painting, and surface presentation separately before choosing optimizations.
 3. Track changed screen cells and redraw only affected regions, including cursor, selection, and scrollback invalidation.
@@ -12,13 +14,17 @@ RusmuX now has tabs, two-pane splits, persisted preferences, a WGPU frame-presen
 
 ## Differentiating features to evaluate
 
-- **Command blocks in scrollback:** group output by prompt/command and display duration and exit status, while preserving ordinary terminal stream behavior for shell integrations that opt in.
-- **Local session search:** index command/output metadata locally with explicit retention controls and no network account or telemetry requirement.
+- **Command blocks in scrollback:** basic OSC 133 blocks show command, duration, and exit status, with bounded in-memory history and gutter markers. Sourceable Bash, Zsh, Fish, and PowerShell integrations are included; other shells and richer scrollback navigation remain future work.
+- **Local session search:** opt-in local search now indexes bounded command/status/duration data and short output excerpts, with a fixed 2,000-entry cap and clear-history action. Per-age retention controls and richer cross-session grouping remain future work.
 - **Safe session capsules:** export a reproducible session description with selected environment keys, working directory, and replayable input; redact likely secrets and show the redaction preview before export.
 - **Workspace launch recipes:** versionable layouts that start a set of shells and working directories without bundling a shell language or silently executing a project file.
 - **Adaptive rendering:** reduce work while the window is hidden or unchanged, then prioritize prompt and cursor updates when interaction resumes.
 - **Terminal graphics coverage:** extend beyond direct PNG Kitty uploads toward documented transfer, placement, scrolling, query, and deletion semantics; implement iTerm2/Sixel only behind independent decoders and explicit memory budgets.
-- **Nested pane layouts:** replace the current two-pane split with a resizable split tree and saved workspace layouts. Keep per-pane PTY dimensions, focus, scrollback, and selection isolated.
+- **Workspace layouts:** RusmuX restores tab names, resizable two-pane split proportions, and active tab/pane selection, starting fresh shells. Nested split trees, working-directory restoration, and process/session continuity remain future work.
 - **Terminal conformance:** use curated VT/ECMA-48 test streams and application compatibility checks before claiming support for particular terminal behaviors.
+- **Accessibility:** manual high-contrast rendering, Windows high-contrast detection, and an AccessKit tree for tab names and visible active-pane text are implemented, including screen-reader tab activation. Modal-panel semantics, off-screen scrollback navigation, and non-Windows platform high-contrast detection remain future work.
+- **Fonts:** a bounded platform fallback chain and shaping-based ligatures for contiguous printable ASCII cells in the primary font are implemented. Full run shaping across style boundaries and fallback ligatures remain future work.
 
 Security and privacy review are required before implementing integrations that capture command text, environment values, or scrollback. Features should be opt-in when they record or export shell data.
+
+The VT parser and Kitty graphics APC state machine have bounded `cargo-fuzz` targets with scheduled/manual CI runs. Focused conformance tests now cover printable text, cursor positioning, line erasure, SGR color, bracketed paste, scrollback, and input chunk boundaries; a comprehensive VT/ECMA-48 corpus and broader compatibility claims remain future work.

@@ -100,6 +100,13 @@ impl GpuBlit {
 }
 
 impl Renderer {
+    pub fn status_label(&self) -> &'static str {
+        match &self.backend {
+            Backend::Gpu(_) => "GPU",
+            Backend::Cpu(_) => "SW",
+        }
+    }
+
     pub fn new(window: Arc<Window>, size: PhysicalSize<u32>) -> Result<Self> {
         let size = PhysicalSize::new(size.width.max(1), size.height.max(1));
         let mode = std::env::var("RUSMUX_RENDERER").unwrap_or_default();
@@ -131,8 +138,18 @@ impl Renderer {
     fn software(window: Arc<Window>, size: PhysicalSize<u32>) -> Result<Self> {
         let context = softbuffer::Context::new(window.clone())
             .map_err(|e| anyhow::anyhow!("creating software graphics context: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window)
+        let mut surface = softbuffer::Surface::new(&context, window)
             .map_err(|e| anyhow::anyhow!("creating software window surface: {e}"))?;
+        surface
+            .resize(
+                size.width
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid framebuffer width"))?,
+                size.height
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid framebuffer height"))?,
+            )
+            .map_err(|e| anyhow::anyhow!("resizing software framebuffer: {e}"))?;
         eprintln!("rusmux: using software frame presentation");
         Ok(Self {
             backend: Backend::Cpu(surface),

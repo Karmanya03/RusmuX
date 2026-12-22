@@ -1,0 +1,239 @@
+cargo:rerun-if-env-changed=CUSTOM_LIBFUZZER_PATH
+cargo:rerun-if-changed=libfuzzer\FuzzerCrossOver.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerDataFlowTrace.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerDriver.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtFunctionsDlsym.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtFunctionsWeak.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtFunctionsWindows.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtraCounters.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtraCountersDarwin.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerExtraCountersWindows.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerFork.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerInterceptors.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerIO.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerIOPosix.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerIOWindows.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerLoop.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerMain.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerMerge.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerMutate.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerSHA1.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerTracePC.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtil.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtilDarwin.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtilFuchsia.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtilLinux.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtilPosix.cpp
+cargo:rerun-if-changed=libfuzzer\FuzzerUtilWindows.cpp
+cargo:rerun-if-env-changed=CC_FORCE_DISABLE
+CC_FORCE_DISABLE = None
+cargo:rerun-if-env-changed=CC_PREFER_CLANG_CL_OVER_MSVC
+CC_PREFER_CLANG_CL_OVER_MSVC = None
+cargo:rerun-if-env-changed=VCINSTALLDIR
+VCINSTALLDIR = None
+cargo:rerun-if-env-changed=VSTEL_MSBuildProjectFullPath
+VSTEL_MSBuildProjectFullPath = None
+cargo:rerun-if-env-changed=VCToolsVersion
+VCToolsVersion = None
+cargo:rerun-if-env-changed=VSCMD_ARG_VCVARS_SPECTRE
+VSCMD_ARG_VCVARS_SPECTRE = None
+cargo:rerun-if-env-changed=WindowsSdkDir
+WindowsSdkDir = None
+cargo:rerun-if-env-changed=WindowsSDKVersion
+WindowsSDKVersion = None
+cargo:rerun-if-env-changed=LIB
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+cargo:rerun-if-env-changed=INCLUDE
+INCLUDE = None
+cargo:rerun-if-env-changed=CXX_x86_64-pc-windows-msvc
+CXX_x86_64-pc-windows-msvc = None
+cargo:rerun-if-env-changed=CXX_x86_64_pc_windows_msvc
+CXX_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=HOST_CXX
+HOST_CXX = None
+cargo:rerun-if-env-changed=CXX
+CXX = None
+cargo:rerun-if-env-changed=EXTERNAL_INCLUDE
+cargo:rerun-if-env-changed=CL
+cargo:rerun-if-env-changed=_CL_
+cargo:rerun-if-env-changed=LIBPATH
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CPPFLAGS
+CPPFLAGS = None
+cargo:rerun-if-env-changed=HOST_CPPFLAGS
+HOST_CPPFLAGS = None
+cargo:rerun-if-env-changed=CPPFLAGS_x86_64_pc_windows_msvc
+CPPFLAGS_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=CPPFLAGS_x86_64-pc-windows-msvc
+CPPFLAGS_x86_64-pc-windows-msvc = None
+cargo:rerun-if-env-changed=CXXFLAGS
+CXXFLAGS = None
+cargo:rerun-if-env-changed=HOST_CXXFLAGS
+HOST_CXXFLAGS = None
+cargo:rerun-if-env-changed=CXXFLAGS_x86_64_pc_windows_msvc
+CXXFLAGS_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=CXXFLAGS_x86_64-pc-windows-msvc
+CXXFLAGS_x86_64-pc-windows-msvc = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+FuzzerDataFlowTrace.cpp
+FuzzerCrossOver.cpp
+FuzzerDriver.cpp
+FuzzerExtFunctionsDlsym.cpp
+FuzzerExtFunctionsWeak.cpp
+FuzzerExtFunctionsWindows.cpp
+FuzzerExtraCounters.cpp
+FuzzerExtraCountersDarwin.cpp
+FuzzerExtraCountersWindows.cpp
+FuzzerFork.cpp
+FuzzerInterceptors.cpp
+FuzzerIO.cpp
+FuzzerIOPosix.cpp
+FuzzerIOWindows.cpp
+FuzzerLoop.cpp
+FuzzerMain.cpp
+FuzzerMerge.cpp
+FuzzerMutate.cpp
+FuzzerSHA1.cpp
+FuzzerTracePC.cpp
+FuzzerUtil.cpp
+FuzzerUtilDarwin.cpp
+FuzzerUtilFuchsia.cpp
+FuzzerUtilLinux.cpp
+FuzzerUtilPosix.cpp
+FuzzerUtilWindows.cpp
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(306): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(306): note: the template instantiation context (the oldest one first) is
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(674): note: see reference to class template instantiation 'std::basic_ostream<char,std::char_traits<char>>' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(299): note: while compiling class template member function 'std::basic_ostream<char,std::char_traits<char>> &std::basic_ostream<char,std::char_traits<char>>::operator <<(unsigned int)'
+libfuzzer\FuzzerSHA1.cpp(214): note: see the first reference to 'std::basic_ostream<char,std::char_traits<char>>::operator <<' in 'fuzzer::Sha1ToString'
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
+C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\include\__msvc_ostream.hpp(777): note: the template instantiation context (the oldest one first) is
+D:\WorkArea\Developer\Rust\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\libfuzzer-sys-0.4.13\libfuzzer\FuzzerCommand.h(144): note: see reference to function template instantiation 'std::basic_ostream<char,std::char_traits<char>> &std::operator <<<std::char_traits<char>>(std::basic_ostream<char,std::char_traits<char>> &,const char *)' being compiled
+CC_FORCE_DISABLE = None
+cargo:rerun-if-env-changed=AR_x86_64-pc-windows-msvc
+AR_x86_64-pc-windows-msvc = None
+cargo:rerun-if-env-changed=AR_x86_64_pc_windows_msvc
+AR_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=HOST_AR
+HOST_AR = None
+cargo:rerun-if-env-changed=AR
+AR = None
+CC_PREFER_CLANG_CL_OVER_MSVC = None
+VCINSTALLDIR = None
+VSTEL_MSBuildProjectFullPath = None
+VCToolsVersion = None
+VSCMD_ARG_VCVARS_SPECTRE = None
+WindowsSdkDir = None
+WindowsSDKVersion = None
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+INCLUDE = None
+CXX_x86_64-pc-windows-msvc = None
+CXX_x86_64_pc_windows_msvc = None
+HOST_CXX = None
+CXX = None
+VCINSTALLDIR = None
+VSTEL_MSBuildProjectFullPath = None
+VCToolsVersion = None
+VSCMD_ARG_VCVARS_SPECTRE = None
+WindowsSdkDir = None
+WindowsSDKVersion = None
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+INCLUDE = None
+cargo:rerun-if-env-changed=ARFLAGS
+ARFLAGS = None
+cargo:rerun-if-env-changed=HOST_ARFLAGS
+HOST_ARFLAGS = None
+cargo:rerun-if-env-changed=ARFLAGS_x86_64_pc_windows_msvc
+ARFLAGS_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=ARFLAGS_x86_64-pc-windows-msvc
+ARFLAGS_x86_64-pc-windows-msvc = None
+AR_x86_64-pc-windows-msvc = None
+AR_x86_64_pc_windows_msvc = None
+HOST_AR = None
+AR = None
+CC_PREFER_CLANG_CL_OVER_MSVC = None
+VCINSTALLDIR = None
+VSTEL_MSBuildProjectFullPath = None
+VCToolsVersion = None
+VSCMD_ARG_VCVARS_SPECTRE = None
+WindowsSdkDir = None
+WindowsSDKVersion = None
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+INCLUDE = None
+CXX_x86_64-pc-windows-msvc = None
+CXX_x86_64_pc_windows_msvc = None
+HOST_CXX = None
+CXX = None
+VCINSTALLDIR = None
+VSTEL_MSBuildProjectFullPath = None
+VCToolsVersion = None
+VSCMD_ARG_VCVARS_SPECTRE = None
+WindowsSdkDir = None
+WindowsSDKVersion = None
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+INCLUDE = None
+ARFLAGS = None
+HOST_ARFLAGS = None
+ARFLAGS_x86_64_pc_windows_msvc = None
+ARFLAGS_x86_64-pc-windows-msvc = None
+CC_PREFER_CLANG_CL_OVER_MSVC = None
+VCINSTALLDIR = None
+VSTEL_MSBuildProjectFullPath = None
+VCToolsVersion = None
+VSCMD_ARG_VCVARS_SPECTRE = None
+WindowsSdkDir = None
+WindowsSDKVersion = None
+LIB = None
+PATH = Some(D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib;C:\VulkanSDK\1.4.363.1\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\NVIDIA Corporation\NVIDIA App\NvDLISR;C:\Program Files\dotnet\;C:\Program Files\nodejs\;C:\Program Files\WinDirStat\;C:\Program Files (x86)\IncrediBuild;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\GitHub CLI\;C:\Users\karma\.local\bin;C:\Users\karma\AppData\Local\Programs\Python\Python313\Scripts\;C:\Users\karma\AppData\Local\Programs\Python\Python313\;C:\Users\karma\AppData\Local\Programs\Python\Launcher\;C:\Users\karma\AppData\Local\Microsoft\WindowsApps;C:\Users\karma\.dotnet\tools;D:\WorkArea\Microsoft VS Code\bin;C:\Users\karma\AppData\Local\GitHubCopilotCLI\;D:\WorkArea\Microsoft VS Code\bin\copilot-shim;D:\WorkArea\Developer\Rust\cargo\bin;D:\WorkArea\Developer\NpmGlobal;C:\Users\karma\.dotnet\tools;C:\Users\karma\AppData\Local\Programs\Ollama;C:\Users\karma\.cache\lm-studio\bin;C:\Users\karma\AppData\Local\Programs\DockerDesktop\resources\bin;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@vscode\ripgrep-universal\bin\win32-x64;d:\WorkArea\Microsoft VS Code\5333c1dd67\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-x64\ripgrep\bin\win32-x64;D:\WorkArea\Developer\Rust\rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin)
+INCLUDE = None
+CXX_x86_64-pc-windows-msvc = None
+CXX_x86_64_pc_windows_msvc = None
+HOST_CXX = None
+CXX = None
+cargo:rustc-link-search=native=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\atlmfc\lib\x64
+cargo:rustc-link-lib=static=fuzzer
+cargo:rustc-link-search=native=D:\WorkArea\Projects\Rusmux\fuzz\target\debug\build\libfuzzer-sys/73aecd1d926feffe\out
+cargo:rerun-if-env-changed=CXXSTDLIB_x86_64-pc-windows-msvc
+CXXSTDLIB_x86_64-pc-windows-msvc = None
+cargo:rerun-if-env-changed=CXXSTDLIB_x86_64_pc_windows_msvc
+CXXSTDLIB_x86_64_pc_windows_msvc = None
+cargo:rerun-if-env-changed=HOST_CXXSTDLIB
+HOST_CXXSTDLIB = None
+cargo:rerun-if-env-changed=CXXSTDLIB
+CXXSTDLIB = None

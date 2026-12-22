@@ -1,0 +1,24 @@
+name: Fuzz terminal parsers
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+      - name: Fuzz VT parser
+        run: cargo +nightly fuzz run vt_parser -- -max_total_time=60 -max_len=1048576 -dict=fuzz/dictionaries/vt_parser.dict
+      - name: Fuzz Kitty graphics APC parser
+        run: cargo +nightly fuzz run kitty_graphics -- -max_total_time=60 -max_len=9000000 -dict=fuzz/dictionaries/kitty_graphics.dict

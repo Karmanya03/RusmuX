@@ -1,9 +1,9 @@
 [package]
 name = "rusmux"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A graphical Rust terminal emulator for Linux and macOS"
+description = "A graphical Rust terminal emulator for Linux, macOS, and Windows"
 license = "MIT"
 
 [dependencies]
@@ -21,6 +21,11 @@ softbuffer = "0.4"
 toml = "0.8"
 vt100 = "0.18"
 winit = "0.30"
+accesskit = "0.21.1"
+accesskit_winit = "0.29.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 naga = { version = "29", features = ["wgsl-in"] }
@@ -29,4 +34,3 @@ naga = { version = "29", features = ["wgsl-in"] }
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"

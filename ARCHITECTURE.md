@@ -69,38 +69,45 @@ sequenceDiagram
     S-->>E: present software surface
 ```
 
-Input travels in the opposite direction: window key or paste events are encoded as terminal bytes and written to the PTY master. A window resize updates the PTY size and resizes the parser grid. Scrollback and selection are frontend state layered on the parser's screen.
+Input travels in the opposite direction: window key or paste events are encoded as terminal bytes and written to the PTY master. When the running program enables xterm mouse reporting, pointer press, release, motion and wheel events are encoded (SGR, legacy or UTF-8) and written to the PTY; holding `Shift` keeps local selection. Arrow, Home and End keys follow application cursor mode, and the cursor draws the block, bar or underline style requested with DECSCUSR. A window resize updates the PTY size and resizes the parser grid. Scrollback and selection are frontend state layered on the parser's screen.
 
 ## Responsibilities and ownership
 
 | Area | Current implementation | Responsibility |
 |---|---|---|
 | Window/events | `winit` | Window lifecycle, keyboard, mouse, resize, focus, and redraw events |
+| Accessibility | `accesskit` + `accesskit_winit` | Expose tab labels and active visible pane text; screen-reader tab activation selects the tab |
+| Shell detection | `shell.rs` | Detect the machine's shell (PowerShell 7, Windows PowerShell, cmd.exe on Windows; `$SHELL`, passwd login shell, then platform fallback on Unix) and build the arguments that run a quick-action command in that shell |
 | PTY/process | `portable-pty` | Create a native PTY, spawn the selected shell, read output off the UI thread, write user input, and propagate terminal dimensions |
 | Terminal state | `vt100` | Parse terminal output into a cell grid with colors, cursor, alternate screen, and scrollback |
-| Terminal callbacks | `TerminalCallbacks` | Capture OSC window-title changes for the window title |
+| Terminal callbacks | `TerminalCallbacks` | Capture OSC titles, bounded OSC 8 links, and bounded OSC 133 command metadata |
 | Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable packed CPU frame; copy it directly to the WGPU texture, swizzle color channels in a cached GPU shader, and present it, with a software window-surface fallback |
 | Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG Kitty transfers, chunk assembly, a capped image cache, basic placements, and deletion |
 | Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
 | CLI | `clap` | Parse shell selection and command arguments |
+| Process controls | `process_controls.rs` on Windows | Apply opt-in execution-speed throttling and explicit working-set trimming to inactive PTY child processes; sample working-set sizes for the resource panel; no elevation is requested |
 
-The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY parser and may own a second split-pane PTY. Each pane owns its writer, child process control handle, parser, image state, and bounded output receiver. Reader threads send immutable byte chunks through a 64-item synchronous channel and a small winit wakeup event. At 16 KiB per read, each pane's queued PTY output is capped near 1 MiB; if the UI falls behind, that reader blocks and PTY backpressure slows its child. Child-watcher threads wait for each shell and update a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of screen grids.
+The event loop owns `App` and a vector of terminal tabs. Each tab owns one PTY parser and may own a second split-pane PTY; the split ratio is bounded and persisted with the workspace layout. Each pane owns its writer, child process control handle, parser, image state, and bounded output receiver. Reader threads send immutable byte chunks through a 64-item synchronous channel and a small winit wakeup event. At 16 KiB per read, each pane's queued PTY output is capped near 1 MiB; if the UI falls behind, that reader blocks and PTY backpressure slows its child. Child-watcher threads wait for each shell and update a shared liveness flag. UI state and terminal parsing remain on the event-loop thread to avoid concurrent mutation of screen grids.
+
+The AccessKit tree exposes tab labels and visible text from active panes. It is intentionally read-only apart from selecting tabs, omits modal panels and off-screen scrollback, and is initialized before the window is shown.
+
+On Windows, efficiency mode is disabled by default and can be enabled in preferences. When enabled, RusmuX uses `SetProcessInformation` to throttle execution speed for inactive tab/pane child processes and clears the throttle when they become active. A separate preferences action can manually request trimming the working sets of inactive direct PTY child processes. Trimming may cause paging delays when a shell resumes. `Ctrl+Shift+R` opens a resource panel that measures time to first frame and samples each live direct shell process's resident working set once per second; its total is a sum, so shared pages can be counted more than once. From that panel, `P` stops draining the selected inactive pane's bounded PTY queue and applies process throttling; queued output is preserved and activation resumes draining. This provides backpressure but does not stop child work that does not write to the PTY. These controls do not suspend a process, target descendants, nor request elevation; API failures are reported to stderr and the preferences panel reports trim results.
 
 ## Startup and runtime flow
 
-1. Parse `--shell` and trailing command arguments. If no shell is specified, use `$SHELL`; otherwise let `portable-pty` select the platform default program.
-2. Create a native window, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics.
+1. Parse `--shell` and trailing command arguments. If no shell is specified, auto-detect the machine's shell: on Windows prefer PowerShell 7, then Windows PowerShell, then `cmd.exe`; on Unix prefer `$SHELL`, then the login shell from `/etc/passwd`, then the platform fallback list (zsh first on macOS; bash, zsh, fish, then sh on Linux).
+2. Create a hidden native window, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics. Initialize the AccessKit adapter before showing the window.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
 4. Parse PTY output and scan a bounded side channel for Kitty direct-PNG sequences. Render the active tab's one or two panes and tab strip when the window requests a redraw.
 5. On resize, update every tab and pane's PTY/parser dimensions. Closing a pane or tab terminates only its child processes; closing the window terminates all remaining processes.
 
-Keyboard shortcuts create/switch/close tabs, split a tab into two side-by-side PTYs, focus either pane, and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed list of direct program/argument pairs in new tabs; it does not pass user-provided command strings through a shell. Appearance settings are read from and saved to a user TOML file. The palette currently covers formatting, Clippy, tests, `cargo audit`, and Git review commands. `RUSMUX_RENDERER=software` forces the fallback; `RUSMUX_RENDERER=gpu` makes WGPU initialization mandatory.
+Keyboard shortcuts create/switch/close tabs, split a tab into two side-by-side PTYs, focus either pane, and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed, allowlisted list of commands in new tabs through the autodetected shell: PowerShell (`-NoLogo -Command ...`) or `cmd.exe` (`/D /C ...`) on Windows, and the login shell (`-l -c ...`) on Linux/macOS. It never passes user-provided text to the shell. Each action stores a Unix command and a Windows PowerShell command, so platform-specific entries such as system information and disk usage show and run the matching variant. Appearance settings are read from and saved to a user TOML file. The palette covers formatting, Clippy, tests, `cargo audit`, Git review, system information, and disk usage. `RUSMUX_RENDERER=software` forces the fallback; `RUSMUX_RENDERER=gpu` makes WGPU initialization mandatory.
 
 ## Failure handling
 
 - **Window or graphics setup:** startup returns an error with context if window or surface setup fails. WGPU adapter/device setup falls back to softbuffer unless `RUSMUX_RENDERER=gpu` requires it. Frame allocation, resize, upload, and present errors are reported with context.
 - **Inline graphics:** APC collection is limited to 8 MiB; decoded PNG dimensions and allocation are limited, cached image pixels are capped at 4 MiB per pane, and placements at 128 per pane. Invalid/unsupported transfers are ignored. Kitty file and shared-memory transfer modes are never opened, avoiding terminal-sequence-controlled filesystem access.
-- **Font discovery:** `RUSMUX_FONT` is tried first, followed by known Linux/macOS monospace font paths. Font reads are capped at 64 MiB. If an explicit font cannot be read or parsed, startup fails with its path and error; if no fallback font parses, startup requests `RUSMUX_FONT`.
+- **Font discovery:** `RUSMUX_FONT` is tried first, followed by known platform monospace and text font paths; up to six faces and 96 MiB total are retained, and each file is capped at 64 MiB. Missing glyphs use the first fallback face that contains them. If an explicit font cannot be read or parsed, startup fails with its path and error; if no default font parses, startup requests `RUSMUX_FONT`.
 - **PTY and process startup:** PTY open, reader/writer creation, shell spawn, and worker-thread spawn each return contextual startup errors.
 - **PTY I/O:** read failure ends the reader thread; write/flush failure is logged without panicking the UI thread.
 - **Resize:** invalid zero-sized dimensions are ignored; PTY resize errors are logged and the parser grid remains at its prior size.
@@ -113,6 +120,7 @@ Keyboard shortcuts create/switch/close tabs, split a tab into two side-by-side P
 flowchart TD
     Start{Choose installer} -->|Build from source| Source[scripts/install.sh]
     Start -->|Verified release archive| Binary[scripts/install-binary.sh]
+    Start -->|Experimental Windows package| Win[Per-user setup executable or PowerShell archive installer]
     Source --> Kernel{uname kernel}
     Binary --> Kernel
     Kernel -->|Linux| Distro[Read /etc/os-release]
@@ -121,21 +129,23 @@ flowchart TD
     Mac --> UserBin
     UserBin --> Profile[Add ~/.local/bin to detected shell profile once]
     UserBin --> Desktop[Linux: write user desktop entry]
-    Distro --> OptIn{--no-default?}
-    OptIn -->|Yes| Done[Finish user install]
-    OptIn -->|No, supported alternatives tool| System[Install /usr/local/bin/rusmux with sudo]
+    Distro --> OptIn{--set-default?}
+    Win --> WinUser[Install under LocalAppData; no elevation]
+    WinUser --> WinPath[Add install directory to user PATH]
+    OptIn -->|No| Done[Finish user install]
+    OptIn -->|Yes, supported alternatives tool| System[Install /usr/local/bin/rusmux with sudo]
     System --> Default[Select x-terminal-emulator alternative]
     OptIn -->|No, unsupported distro| Manual[Keep install; print desktop-specific instructions]
 ```
 
-The installer performs a user install and attempts to set Linux's `x-terminal-emulator` default on supported distro families. That step installs a system copy with `sudo` and changes a system-wide alternatives link; pass `--no-default` to skip it. Debian-family systems commonly expose `x-terminal-emulator` through `update-alternatives`; Fedora/RHEL-family systems use the `alternatives` tool, but desktop launchers can also store their own terminal preference. macOS receives an app bundle and a PATH command; there is no universal supported command-line API to replace Terminal.app as the default terminal for all applications.
+The Linux/macOS installer performs a user install and changes no system-wide terminal settings by default. Passing `--set-default` on supported Linux distributions installs a system copy with `sudo` and changes the `x-terminal-emulator` alternatives link. Debian-family systems commonly expose `x-terminal-emulator` through `update-alternatives`; Fedora/RHEL-family systems use the `alternatives` tool, but desktop launchers can also store their own terminal preference. macOS receives an app bundle and a PATH command; there is no universal supported command-line API to replace Terminal.app as the default terminal for all applications. Experimental Windows releases include an Inno Setup executable configured with `PrivilegesRequired=lowest` and a PowerShell ZIP installer that verifies the archive SHA-256. Both install under `%LOCALAPPDATA%\Programs\RusmuX`; the PowerShell installer also modifies only the current user's PATH. Neither artifact is digitally signed.
 
 ## Current design limits
 
-The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU copies packed pixels and performs channel conversion/presentation when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. No Kitty performance-parity claim is made: repeatable, controlled comparisons against a named Kitty version on matching hardware have not been run. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. `vt100` supplies a useful screen parser but RusmuX does not yet implement all terminal query replies, mouse reporting, font fallback/shaping, nested panes, or Sixel/iTerm2 image protocols. These are known design gaps, not hidden optional modules.
+The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU copies packed pixels and performs channel conversion/presentation when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. No Kitty performance-parity claim is made: repeatable, controlled comparisons against a named Kitty version on matching hardware have not been run. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. `vt100` supplies a useful screen parser. RusmuX answers common terminal queries (cursor position, device attributes, text-area size, and OSC 10/11/12 color queries), supports xterm mouse reporting and DECSCUSR cursor styles, but does not implement every reply, nested panes, or Sixel/iTerm2 image protocols. Ligature shaping for ASCII runs is implemented through `swash`. These are known design gaps, not hidden optional modules.
 
 The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
 
-The app's font rasterizer was moved to `swash`/`skrifa`; `cargo audit` still reports `ttf-parser` as unmaintained through the Linux-only `winit -> sctk-adwaita -> ab_glyph` dependency chain. See [SECURITY.md](SECURITY.md) for the audited status and handling plan.
+The app's font rasterizer was moved to `swash`/`skrifa`; `cargo audit` still reports `ttf-parser` as unmaintained through the Linux-only `winit -> sctk-adwaita -> ab_glyph` dependency chain. Windows builds use the native ConPTY implementation in `portable-pty`, prefer PowerShell 7 then Windows PowerShell then `cmd.exe`, and store preferences under `%APPDATA%\RusmuX`. Unix builds select `$SHELL`, then the `/etc/passwd` login shell, then platform fallbacks (zsh on macOS; bash/zsh/fish/sh on Linux) and store preferences under `~/.config/rusmux/config.toml`. Their external executable manifest requests `asInvoker`; package archives must keep `rusmux.exe.manifest` beside `rusmux.exe`. See [SECURITY.md](SECURITY.md) for the audited status and handling plan.
 
 Next, move the pane tree, terminal state, protocol/image cache, and renderer out of `src/main.rs` behind explicit module interfaces. Keep the event loop as the only owner of mutable terminal state, and preserve the PTY byte-stream boundary so shell compatibility remains independent of the renderer. Performance work and proposed distinctive features are tracked in [ROADMAP.md](ROADMAP.md).

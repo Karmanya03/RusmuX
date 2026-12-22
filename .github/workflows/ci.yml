@@ -23,3 +23,18 @@ jobs:
         run: cargo test --locked
       - name: Check release build
         run: cargo check --release --locked
+
+  windows-checks:
+    name: Windows format, lint, test, build
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Check release build
+        run: cargo build --release --locked

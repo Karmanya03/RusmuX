@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION=1.0.0
+VERSION=2.0.0
 REPOSITORY=https://github.com/Karmanya03/RusmuX
 OS=$(uname -s)
 ARCH=$(uname -m)
@@ -34,8 +34,8 @@ asset="rusmux-$VERSION-$PLATFORM.tar.gz"
 base="$REPOSITORY/releases/download/v$VERSION"
 temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/rusmux-install.XXXXXX")
 trap 'rm -rf "$temp_dir"' EXIT HUP INT TERM
-curl -fsSL "$base/$asset" -o "$temp_dir/$asset"
-curl -fsSL "$base/$asset.sha256" -o "$temp_dir/$asset.sha256"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$base/$asset" -o "$temp_dir/$asset"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$base/$asset.sha256" -o "$temp_dir/$asset.sha256"
 if [ "$checksum_tool" = sha256sum ]; then
     (cd "$temp_dir" && sha256sum -c "$asset.sha256")
 else

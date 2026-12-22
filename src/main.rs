@@ -2,23 +2,27 @@ use anyhow::{Context, Result, bail};
 use clap::Parser as ClapParser;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Write},
     num::NonZeroU16,
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use swash::zeno::Format;
 use swash::{
     FontRef,
     scale::{Render, ScaleContext, Source},
+    shape::{ShapeContext, cluster::Glyph as ShapedGlyph},
 };
+use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 use winit::{
     dpi::{LogicalSize, PhysicalSize},
     event::{ElementState, Event, Ime, KeyEvent, WindowEvent},
@@ -27,31 +31,94 @@ use winit::{
     window::{Icon, Window},
 };
 
+mod accessibility;
 mod actions;
 mod graphics;
+mod history;
+mod process_controls;
 mod renderer;
 mod settings;
+mod shell;
+mod workspace;
 
 const PAD_X: u32 = 18;
 const PAD_Y: u32 = 18;
 const TAB_BAR_HEIGHT: u32 = 32;
 const TAB_WIDTH: u32 = 160;
+const TAB_CONTROLS_WIDTH: u32 = 104;
+const MAX_TAB_NAME_CHARS: usize = 16;
 const MAX_TERMINAL_TABS: usize = 32;
 const SPLIT_GUTTER: u32 = 2;
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FONT_CHAIN_BYTES: usize = 96 * 1024 * 1024;
+const MAX_FONT_CHAIN_FACES: usize = 6;
 const MAX_FRAMEBUFFER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ACCESSIBLE_TEXT_BYTES: usize = 64 * 1024;
+const MAX_SEARCH_MATCHES: usize = 1_000;
+const MAX_COMMAND_BLOCKS: usize = 512;
+const MAX_COMMAND_CHARS: usize = 256;
 const PTY_READ_BYTES: usize = 16 * 1024;
 const PTY_QUEUE_CHUNKS: usize = 64;
 
 #[derive(ClapParser, Debug, Default)]
 #[command(version, about = "A graphical terminal emulator")]
 struct Args {
-    /// Shell or program to run (defaults to $SHELL, then a platform shell)
+    /// Shell or program to run (defaults to the detected shell: PowerShell on Windows, $SHELL or the login shell on Unix)
     #[arg(long)]
     shell: Option<String>,
     /// Arguments passed to the shell/program
     #[arg(trailing_var_arg = true)]
     command_args: Vec<String>,
+}
+
+fn visible_hyperlink_ranges(
+    spans: &VecDeque<HyperlinkSpan>,
+    visible_start: u64,
+    rows: u16,
+    cols: u16,
+) -> Vec<Vec<(u16, u16)>> {
+    let mut ranges = vec![Vec::new(); usize::from(rows)];
+    let visible_end = visible_start.saturating_add(u64::from(rows.saturating_sub(1)));
+    for span in spans {
+        let first = span.start_row.max(visible_start);
+        let last = span.end_row.min(visible_end);
+        if first > last {
+            continue;
+        }
+        for line in first..=last {
+            let row = (line - visible_start) as usize;
+            let start_col = if line == span.start_row {
+                span.start_col
+            } else {
+                0
+            };
+            let end_col = if line == span.end_row {
+                span.end_col
+            } else {
+                cols
+            };
+            let start_col = start_col.min(cols);
+            let end_col = end_col.min(cols);
+            if start_col < end_col {
+                ranges[row].push((start_col, end_col));
+            }
+        }
+    }
+    for row in &mut ranges {
+        row.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(row.len());
+        for &(start, end) in row.iter() {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        *row = merged;
+    }
+    ranges
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +144,150 @@ impl FontFace {
     }
 }
 
+fn trim_terminal_working_set(
+    terminal: &Terminal,
+    is_active: bool,
+    candidates: &mut usize,
+    trimmed: &mut usize,
+    failed: &mut usize,
+) {
+    let is_alive = *terminal.alive.lock().unwrap_or_else(|e| e.into_inner());
+    if !should_trim_working_set(is_active, is_alive, terminal.process_id.is_some()) {
+        return;
+    }
+    *candidates += 1;
+    let process_id = terminal.process_id.expect("process ID was checked above");
+    match process_controls::trim_working_set(process_id) {
+        Ok(()) => *trimmed += 1,
+        Err(err) => {
+            *failed += 1;
+            eprintln!("rusmux: could not trim child process {process_id} working set: {err:#}");
+        }
+    }
+}
+
+fn sample_terminal_working_set(
+    terminal: &Terminal,
+    previous_samples: &HashMap<u32, Option<u64>>,
+    samples: &mut HashMap<u32, Option<u64>>,
+) {
+    let is_alive = *terminal.alive.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_alive {
+        return;
+    }
+    let Some(process_id) = terminal.process_id else {
+        return;
+    };
+    match process_controls::working_set_bytes(process_id) {
+        Ok(bytes) => {
+            samples.insert(process_id, Some(bytes));
+        }
+        Err(err) => {
+            if !previous_samples
+                .get(&process_id)
+                .is_some_and(Option::is_none)
+            {
+                eprintln!("rusmux: could not sample child process {process_id} memory: {err:#}");
+            }
+            samples.insert(process_id, None);
+        }
+    }
+}
+
+fn resource_row(
+    samples: &HashMap<u32, Option<u64>>,
+    label: &str,
+    terminal: &Terminal,
+) -> (String, Option<u64>) {
+    let is_alive = *terminal.alive.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_alive {
+        return (format!("{label}: exited"), None);
+    }
+    let Some(process_id) = terminal.process_id else {
+        return (format!("{label}: unavailable"), None);
+    };
+    let Some(Some(bytes)) = samples.get(&process_id) else {
+        let state = if terminal.output_paused {
+            "output paused; memory unavailable"
+        } else {
+            "memory unavailable"
+        };
+        return (format!("{label}: {state}"), None);
+    };
+    (
+        format!(
+            "{label}: {:.1} MiB working set{}",
+            *bytes as f64 / 1_048_576.0,
+            if terminal.output_paused {
+                " [output paused]"
+            } else {
+                ""
+            }
+        ),
+        Some(*bytes),
+    )
+}
+
+fn toggle_terminal_output_pause(
+    terminal: &mut Terminal,
+    output_rx: &Receiver<Vec<u8>>,
+    title: &mut String,
+    foreground: u32,
+    background: u32,
+) -> bool {
+    terminal.output_paused = !terminal.output_paused;
+    if !terminal.output_paused && drain_pane_output(terminal, output_rx, foreground, background) {
+        let updated_title = terminal_title(terminal);
+        if !updated_title.is_empty() {
+            *title = updated_title;
+        }
+    }
+    terminal.output_paused
+}
+
+fn resume_terminal_output(
+    terminal: &mut Terminal,
+    output_rx: &Receiver<Vec<u8>>,
+    title: &mut String,
+    foreground: u32,
+    background: u32,
+) -> bool {
+    if !terminal.output_paused {
+        return false;
+    }
+    terminal.output_paused = false;
+    if drain_pane_output(terminal, output_rx, foreground, background) {
+        let updated_title = terminal_title(terminal);
+        if !updated_title.is_empty() {
+            *title = updated_title;
+        }
+    }
+    true
+}
+
+fn toggle_resource_terminal_pause(
+    terminal: &mut Terminal,
+    output_rx: &Receiver<Vec<u8>>,
+    title: &mut String,
+    is_active: bool,
+    foreground: u32,
+    background: u32,
+) -> String {
+    let is_alive = *terminal.alive.lock().unwrap_or_else(|e| e.into_inner());
+    if !can_pause_terminal(is_active, is_alive) {
+        if !is_alive {
+            return "Selected shell has exited".into();
+        }
+        return "Select a background tab or pane to pause it".into();
+    }
+    let paused = toggle_terminal_output_pause(terminal, output_rx, title, foreground, background);
+    if paused {
+        "PTY output paused; bounded backpressure and process throttling apply".into()
+    } else {
+        "PTY output resumed".into()
+    }
+}
+
 struct CachedGlyph {
     left: i32,
     top: i32,
@@ -85,22 +296,44 @@ struct CachedGlyph {
     alpha: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GlyphKey {
+    Char(char, bool),
+    Shaped {
+        font_index: usize,
+        glyph_id: u16,
+        bold: bool,
+    },
+}
+
 struct Terminal {
     parser: vt100::Parser<TerminalCallbacks>,
+    links: Arc<Mutex<HyperlinkState>>,
     graphics: graphics::KittyGraphics,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     cols: u16,
     rows: u16,
+    scrollback: usize,
     scroll: i32,
     alive: Arc<Mutex<bool>>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
+    process_id: Option<u32>,
+    output_paused: bool,
+    parser_failed: bool,
+    query_pending: Vec<u8>,
+    command_blocks: Arc<Mutex<CommandBlockState>>,
+    history_path: PathBuf,
+    history_enabled: Arc<AtomicBool>,
+    session_history: Arc<Mutex<history::SessionHistory>>,
 }
 
 struct TerminalTab {
     terminal: Terminal,
     output_rx: Receiver<Vec<u8>>,
     title: String,
+    custom_title: Option<String>,
+    split_ratio: f32,
     right: Option<TerminalPane>,
 }
 
@@ -118,10 +351,13 @@ struct App {
     active_tab: usize,
     active_right_pane: bool,
     default_shell: Option<String>,
+    default_tab_title: String,
+    mouse_down: Option<u8>,
     proxy: EventLoopProxy<()>,
-    font: FontFace,
+    font: Vec<FontFace>,
     scale_context: ScaleContext,
-    glyph_cache: HashMap<(char, bool), CachedGlyph>,
+    shape_context: ShapeContext,
+    glyph_cache: HashMap<GlyphKey, CachedGlyph>,
     metric: CellMetric,
     modifiers: ModifiersState,
     selection_start: Option<(u16, u16)>,
@@ -131,17 +367,124 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     cursor_position: (f64, f64),
     should_exit: bool,
+    dragging_split: bool,
     settings: settings::Settings,
+    system_high_contrast: bool,
     settings_path: PathBuf,
+    workspace_path: PathBuf,
+    workspace_restore_enabled: bool,
+    history_path: PathBuf,
+    history_enabled: Arc<AtomicBool>,
+    session_history: Arc<Mutex<history::SessionHistory>>,
     settings_open: bool,
     settings_selection: usize,
+    working_set_status: Option<String>,
+    started_at: Instant,
+    first_frame_elapsed: Option<Duration>,
+    resource_panel_open: bool,
+    command_blocks_open: bool,
+    resource_selection: usize,
+    resource_sampled_at: Option<Instant>,
+    working_set_samples: HashMap<u32, Option<u64>>,
+    resource_action_status: Option<String>,
     palette_open: bool,
     palette_selection: usize,
+    rename_input: Option<String>,
+    pending_paste: Option<String>,
+    search_query: Option<String>,
+    search_matches: Vec<usize>,
+    search_selection: usize,
+    search_match_row: Option<usize>,
+    search_performed: bool,
+    history_search_query: Option<String>,
+    history_matches: Vec<history::HistoryEntry>,
+    history_selection: usize,
+    accessibility_adapter: Option<accesskit_winit::Adapter>,
+    accessibility_tree: Arc<Mutex<accesskit::TreeUpdate>>,
+    accessibility_tab_action: Arc<Mutex<Option<usize>>>,
+}
+
+struct TerminalCallbacks {
+    title: Mutex<String>,
+    links: Arc<Mutex<HyperlinkState>>,
+    command_blocks: Arc<Mutex<CommandBlockState>>,
+    history_path: Option<PathBuf>,
+    history_enabled: Arc<AtomicBool>,
+    session_history: Arc<Mutex<history::SessionHistory>>,
+}
+
+#[derive(Clone)]
+struct HistoryCapture {
+    path: PathBuf,
+    enabled: Arc<AtomicBool>,
+    entries: Arc<Mutex<history::SessionHistory>>,
+}
+
+#[derive(Clone)]
+struct CommandBlock {
+    command: String,
+    output: String,
+    start_row: u64,
+    end_row: u64,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CommandPosition {
+    row: u64,
+    col: u16,
+}
+
+struct ActiveCommand {
+    command: String,
+    start_row: u64,
+    start_col: u16,
+    started_at: Instant,
 }
 
 #[derive(Default)]
-struct TerminalCallbacks {
-    title: Mutex<String>,
+struct CommandBlockState {
+    line_offset: u64,
+    command_start: Option<CommandPosition>,
+    active: Option<ActiveCommand>,
+    blocks: VecDeque<CommandBlock>,
+}
+
+#[derive(Clone)]
+struct HyperlinkSpan {
+    start_row: u64,
+    start_col: u16,
+    end_row: u64,
+    end_col: u16,
+    uri: String,
+}
+
+#[derive(Clone)]
+struct ActiveHyperlink {
+    start_row: u64,
+    start_col: u16,
+    uri: String,
+}
+
+#[derive(Clone, Default)]
+struct HyperlinkState {
+    line_offset: u64,
+    active: Option<ActiveHyperlink>,
+    spans: VecDeque<HyperlinkSpan>,
+}
+
+impl Default for TerminalCallbacks {
+    fn default() -> Self {
+        Self {
+            title: Mutex::new(String::new()),
+            links: Arc::new(Mutex::new(HyperlinkState::default())),
+            command_blocks: Arc::new(Mutex::new(CommandBlockState::default())),
+            history_path: None,
+            history_enabled: Arc::new(AtomicBool::new(false)),
+            session_history: Arc::new(Mutex::new(history::SessionHistory::default())),
+        }
+    }
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
@@ -149,6 +492,342 @@ impl vt100::Callbacks for TerminalCallbacks {
         let decoded = String::from_utf8_lossy(title);
         *self.title.lock().unwrap_or_else(|e| e.into_inner()) = sanitize_window_title(&decoded);
     }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.first().copied() == Some(b"133") {
+            record_command_block(
+                screen,
+                params,
+                &self.command_blocks,
+                self.history_path.as_deref(),
+                &self.history_enabled,
+                &self.session_history,
+            );
+            return;
+        }
+        if params.first().copied() != Some(b"8") || params.len() < 3 {
+            return;
+        }
+        let (row, col) = screen.cursor_position();
+        let mut state = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let row = state.line_offset.saturating_add(u64::from(row));
+        if let Some(active) = state.active.take()
+            && (row, col) > (active.start_row, active.start_col)
+        {
+            if state.spans.len() >= 4096 {
+                state.spans.pop_front();
+            }
+            state.spans.push_back(HyperlinkSpan {
+                start_row: active.start_row,
+                start_col: active.start_col,
+                end_row: row,
+                end_col: col,
+                uri: active.uri,
+            });
+        }
+
+        let uri = params[2..].join(&b';');
+        if let Some(uri) = validate_hyperlink_uri(&uri) {
+            state.active = Some(ActiveHyperlink {
+                start_row: row,
+                start_col: col,
+                uri,
+            });
+        }
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            let mut state = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            state.line_offset = state.line_offset.saturating_add(1);
+            let mut blocks = self
+                .command_blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            blocks.line_offset = blocks.line_offset.saturating_add(1);
+        }
+    }
+}
+
+fn record_command_block(
+    screen: &mut vt100::Screen,
+    params: &[&[u8]],
+    shared_state: &Arc<Mutex<CommandBlockState>>,
+    history_path: Option<&Path>,
+    history_enabled: &AtomicBool,
+    session_history: &Arc<Mutex<history::SessionHistory>>,
+) {
+    let Some(marker) = params.get(1).copied() else {
+        return;
+    };
+    let (row, col) = screen.cursor_position();
+    let finished = {
+        let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+        let position = CommandPosition {
+            row: state.line_offset.saturating_add(u64::from(row)),
+            col,
+        };
+        match marker {
+            b"A" => {
+                state.command_start = None;
+                None
+            }
+            b"B" => {
+                state.command_start = Some(position);
+                None
+            }
+            b"C" => {
+                let Some(start) = state.command_start.take() else {
+                    return;
+                };
+                let command = command_text(screen, start, position, state.line_offset);
+                if command.is_empty() {
+                    return;
+                }
+                state.active = Some(ActiveCommand {
+                    command,
+                    start_row: position.row,
+                    start_col: position.col,
+                    started_at: Instant::now(),
+                });
+                None
+            }
+            b"D" => {
+                let Some(active) = state.active.take() else {
+                    return;
+                };
+                let block = CommandBlock {
+                    command: active.command,
+                    output: command_output(
+                        screen,
+                        active.start_row,
+                        active.start_col,
+                        position.row,
+                        state.line_offset,
+                    ),
+                    start_row: active.start_row,
+                    end_row: position.row,
+                    exit_code: params
+                        .get(2)
+                        .and_then(|value| std::str::from_utf8(value).ok())
+                        .and_then(|value| value.parse().ok()),
+                    duration_ms: active
+                        .started_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                };
+                if state.blocks.len() >= MAX_COMMAND_BLOCKS {
+                    state.blocks.pop_front();
+                }
+                state.blocks.push_back(block.clone());
+                Some(block)
+            }
+            _ => None,
+        }
+    };
+    if let Some(block) = finished
+        && history_enabled.load(Ordering::Relaxed)
+        && let Some(path) = history_path
+    {
+        let entry = history::SessionHistory::entry(
+            block.command,
+            block.output,
+            block.exit_code,
+            block.duration_ms,
+        );
+        if let Err(err) = session_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(entry, path)
+        {
+            eprintln!("rusmux: could not save local session history: {err:#}");
+        }
+    }
+}
+
+fn command_text(
+    screen: &vt100::Screen,
+    start: CommandPosition,
+    end: CommandPosition,
+    line_offset: u64,
+) -> String {
+    let (rows, cols) = screen.size();
+    let first_row = start.row.max(line_offset);
+    let last_row = end
+        .row
+        .min(line_offset.saturating_add(u64::from(rows.get() - 1)));
+    if first_row > last_row {
+        return String::new();
+    }
+    let mut command = String::new();
+    for absolute_row in first_row..=last_row {
+        let row = (absolute_row - line_offset) as u16;
+        let first_col = if absolute_row == start.row {
+            start.col
+        } else {
+            0
+        };
+        let last_col = if absolute_row == end.row {
+            end.col.min(cols.get())
+        } else {
+            cols.get()
+        };
+        for col in first_col..last_col {
+            if let Some(cell) = screen.cell(row, col)
+                && !cell.is_wide_continuation()
+            {
+                for ch in cell.contents().chars().filter(|ch| {
+                    !ch.is_control()
+                        && !matches!(
+                            *ch as u32,
+                            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+                        )
+                }) {
+                    if command.chars().count() >= MAX_COMMAND_CHARS {
+                        return command.trim().to_owned();
+                    }
+                    command.push(ch);
+                }
+            }
+        }
+        if absolute_row != last_row {
+            command.push(' ');
+        }
+    }
+    command.trim().to_owned()
+}
+
+fn command_output(
+    screen: &mut vt100::Screen,
+    start_row: u64,
+    start_col: u16,
+    end_row: u64,
+    line_offset: u64,
+) -> String {
+    const MAX_OUTPUT_BYTES: usize = 512;
+    const MAX_OUTPUT_ROWS: u64 = 12;
+
+    let (rows, cols) = screen.size();
+    let old_scrollback = screen.scrollback();
+    let oldest_row = line_offset.saturating_sub(screen.scrollback_len() as u64);
+    let first_row = start_row
+        .max(oldest_row)
+        .max(end_row.saturating_sub(MAX_OUTPUT_ROWS - 1));
+    let last_row = end_row.min(line_offset.saturating_add(u64::from(rows.get() - 1)));
+    if first_row > last_row {
+        return String::new();
+    }
+
+    let scrollback_len = screen.scrollback_len() as u64;
+    let mut output = String::new();
+    for absolute_row in first_row..=last_row {
+        let (scrollback, row) = if absolute_row < line_offset {
+            ((line_offset - absolute_row).min(scrollback_len) as usize, 0)
+        } else {
+            (0, (absolute_row - line_offset) as u16)
+        };
+        screen.set_scrollback(scrollback);
+        let first_col = if absolute_row == start_row {
+            start_col
+        } else {
+            0
+        };
+        let mut line = String::new();
+        for col in first_col..cols.get() {
+            if let Some(cell) = screen.cell(row, col)
+                && !cell.is_wide_continuation()
+            {
+                for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                    let newline_bytes = usize::from(!output.is_empty());
+                    if output.len() + newline_bytes + line.len() + ch.len_utf8() > MAX_OUTPUT_BYTES
+                    {
+                        break;
+                    }
+                    line.push(ch);
+                }
+            }
+        }
+        let line = line.trim_end();
+        if !line.is_empty() {
+            if !output.is_empty() && output.len() < MAX_OUTPUT_BYTES {
+                output.push('\n');
+            }
+            output.push_str(line);
+        }
+        if output.len() >= MAX_OUTPUT_BYTES {
+            break;
+        }
+    }
+    screen.set_scrollback(old_scrollback);
+    output
+}
+
+fn validate_hyperlink_uri(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return None;
+    }
+    let uri = std::str::from_utf8(bytes).ok()?;
+    if uri.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(uri.to_owned())
+}
+
+fn hyperlink_contains(span: &HyperlinkSpan, row: u64, col: u16) -> bool {
+    if row < span.start_row || row > span.end_row {
+        return false;
+    }
+    match (row == span.start_row, row == span.end_row) {
+        (true, true) => col >= span.start_col && col < span.end_col,
+        (true, false) => col >= span.start_col,
+        (false, true) => col < span.end_col,
+        (false, false) => true,
+    }
+}
+
+fn hyperlink_at(terminal: &Terminal, row: u16, col: u16) -> Option<String> {
+    let state = terminal.links.lock().unwrap_or_else(|e| e.into_inner());
+    let line = state
+        .line_offset
+        .saturating_sub(terminal.scroll as u64)
+        .saturating_add(u64::from(row));
+    state
+        .spans
+        .iter()
+        .rev()
+        .find(|span| hyperlink_contains(span, line, col))
+        .map(|span| span.uri.clone())
+}
+
+fn open_hyperlink(uri: &str) -> Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+
+    command
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting the system URL handler")?;
+    Ok(())
 }
 
 fn sanitize_window_title(input: &str) -> String {
@@ -165,10 +844,286 @@ fn sanitize_window_title(input: &str) -> String {
         .collect()
 }
 
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_admin_prefix(input: &str) -> &str {
+    for prefix in ["administrator: ", "administrator - ", "admin: "] {
+        if let Some(head) = input.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return input[prefix.len()..].trim_start();
+        }
+    }
+    input
+}
+
+fn map_shell_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "pwsh" | "powershell" | "powershell-preview" | "windows powershell" => "PowerShell".into(),
+        "cmd" | "command prompt" => "cmd".into(),
+        "bash" => "bash".into(),
+        "zsh" => "zsh".into(),
+        "fish" => "fish".into(),
+        "sh" | "dash" | "ash" => "sh".into(),
+        "wsl" => "WSL".into(),
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Make a tab title short and readable. Shell paths and common shell names
+/// become friendly names such as `PowerShell` or `zsh`.
+fn concise_tab_title(input: &str) -> String {
+    let cleaned = sanitize_window_title(input);
+    let collapsed = collapse_whitespace(&cleaned);
+    let without_prefix = strip_admin_prefix(&collapsed);
+    if without_prefix.is_empty() {
+        return String::new();
+    }
+    let mapped = if !without_prefix.chars().any(char::is_whitespace)
+        && (without_prefix.contains('\\') || without_prefix.contains('/'))
+    {
+        let file = without_prefix
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(without_prefix);
+        map_shell_name(file)
+    } else {
+        map_shell_name(without_prefix)
+    };
+    mapped.chars().take(MAX_TAB_NAME_CHARS).collect()
+}
+
+fn normalize_tab_name(input: &str) -> Option<String> {
+    let title: String = collapse_whitespace(&sanitize_window_title(input))
+        .chars()
+        .take(MAX_TAB_NAME_CHARS)
+        .collect();
+    (!title.is_empty()).then_some(title)
+}
+
+/// Give duplicate tab names a numeric suffix so each tab is unique within the
+/// window. The suffix counts toward the shared tab-name length limit.
+fn unique_tab_names(bases: &[String]) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    bases
+        .iter()
+        .map(|base| {
+            let base = if base.is_empty() { "terminal" } else { base };
+            let entry = counts.entry(base.to_ascii_lowercase()).or_insert(0);
+            *entry += 1;
+            let count = *entry;
+            if count == 1 {
+                base.chars().take(MAX_TAB_NAME_CHARS).collect()
+            } else {
+                let suffix = format!(" {count}");
+                let limit = MAX_TAB_NAME_CHARS.saturating_sub(suffix.chars().count());
+                let stem: String = base.chars().take(limit).collect();
+                format!("{stem}{suffix}")
+            }
+        })
+        .collect()
+}
+
+fn append_sanitized_text(target: &mut String, text: &str, max_chars: usize) {
+    for ch in text.chars() {
+        if target.chars().count() >= max_chars {
+            break;
+        }
+        let character = sanitize_window_title(&ch.to_string());
+        if character.chars().count() == 1 {
+            target.push_str(&character);
+        }
+    }
+}
+
+fn paste_line_count(text: &str) -> usize {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .lines()
+        .count()
+        .max(if is_multiline_paste(text) { 2 } else { 1 })
+}
+
+fn history_age(timestamp: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let elapsed = now.saturating_sub(timestamp);
+    if elapsed < 60 {
+        "now".into()
+    } else if elapsed < 3_600 {
+        format!("{}m", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{}h", elapsed / 3_600)
+    } else if elapsed < 31_536_000 {
+        format!("{}d", elapsed / 86_400)
+    } else {
+        format!("{}y", elapsed / 31_536_000)
+    }
+}
+
+fn is_multiline_paste(text: &str) -> bool {
+    text.contains('\r') || text.contains('\n')
+}
+
+fn mouse_modifier_bits(modifiers: ModifiersState) -> u8 {
+    let mut bits = 0;
+    if modifiers.shift_key() {
+        bits |= 4;
+    }
+    if modifiers.alt_key() {
+        bits |= 8;
+    }
+    if modifiers.control_key() {
+        bits |= 16;
+    }
+    bits
+}
+
+/// Encode a mouse report for the active xterm mouse encoding.
+fn encode_mouse_event(
+    encoding: MouseProtocolEncoding,
+    code: u8,
+    col: u16,
+    row: u16,
+    release: bool,
+) -> Option<Vec<u8>> {
+    match encoding {
+        MouseProtocolEncoding::Sgr => {
+            let terminator = if release { 'm' } else { 'M' };
+            Some(
+                format!(
+                    "\x1b[<{};{};{}{terminator}",
+                    code,
+                    u32::from(col) + 1,
+                    u32::from(row) + 1
+                )
+                .into_bytes(),
+            )
+        }
+        MouseProtocolEncoding::Default => {
+            let report_code = if release { 3 } else { code };
+            let button = 32u32 + u32::from(report_code);
+            let x = 33 + u32::from(col);
+            let y = 33 + u32::from(row);
+            if button > 255 || x > 255 || y > 255 {
+                return None;
+            }
+            Some(vec![0x1b, b'[', b'M', button as u8, x as u8, y as u8])
+        }
+        MouseProtocolEncoding::Utf8 => {
+            let report_code = if release { 3 } else { code };
+            let button = char::from_u32(32 + u32::from(report_code))?;
+            let x = char::from_u32(33 + u32::from(col))?;
+            let y = char::from_u32(33 + u32::from(row))?;
+            let mut out = b"\x1b[M".to_vec();
+            let mut buffer = [0u8; 4];
+            out.extend_from_slice(button.encode_utf8(&mut buffer).as_bytes());
+            out.extend_from_slice(x.encode_utf8(&mut buffer).as_bytes());
+            out.extend_from_slice(y.encode_utf8(&mut buffer).as_bytes());
+            Some(out)
+        }
+    }
+}
+
+fn cursor_key_bytes(named: &NamedKey, application_cursor: bool) -> Option<&'static [u8]> {
+    Some(match named {
+        NamedKey::ArrowUp if application_cursor => b"\x1bOA",
+        NamedKey::ArrowUp => b"\x1b[A",
+        NamedKey::ArrowDown if application_cursor => b"\x1bOB",
+        NamedKey::ArrowDown => b"\x1b[B",
+        NamedKey::ArrowRight if application_cursor => b"\x1bOC",
+        NamedKey::ArrowRight => b"\x1b[C",
+        NamedKey::ArrowLeft if application_cursor => b"\x1bOD",
+        NamedKey::ArrowLeft => b"\x1b[D",
+        NamedKey::Home if application_cursor => b"\x1bOH",
+        NamedKey::Home => b"\x1b[H",
+        NamedKey::End if application_cursor => b"\x1bOF",
+        NamedKey::End => b"\x1b[F",
+        _ => return None,
+    })
+}
+
+fn settings_option_count() -> usize {
+    if cfg!(windows) { 10 } else { 8 }
+}
+
+fn should_throttle_child(efficiency_mode: bool, output_paused: bool, is_active: bool) -> bool {
+    (efficiency_mode || output_paused) && !is_active
+}
+
+fn should_trim_working_set(is_active: bool, is_alive: bool, has_process_id: bool) -> bool {
+    !is_active && is_alive && has_process_id
+}
+
+fn can_pause_terminal(is_active: bool, is_alive: bool) -> bool {
+    !is_active && is_alive
+}
+
+fn apply_process_efficiency(process_id: Option<u32>, enabled: bool, alive: bool) {
+    if !alive {
+        return;
+    }
+    if !enabled && process_id.is_none() {
+        return;
+    }
+    let Some(process_id) = process_id else {
+        eprintln!("rusmux: cannot update efficiency mode: child process ID is unavailable");
+        return;
+    };
+    if let Err(err) = process_controls::set_efficiency_mode(process_id, enabled) {
+        eprintln!("rusmux: could not update efficiency mode: {err:#}");
+    }
+}
+
+fn effective_high_contrast(user_preference: bool, system_preference: bool) -> bool {
+    user_preference || system_preference
+}
+
+#[cfg(windows)]
+fn system_high_contrast_enabled() -> bool {
+    use windows_sys::Win32::UI::{
+        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+    };
+
+    let mut preferences = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let succeeded = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            preferences.cbSize,
+            &mut preferences as *mut HIGHCONTRASTW as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    if succeeded == 0 {
+        eprintln!(
+            "rusmux: could not read Windows high-contrast setting: {}",
+            std::io::Error::last_os_error()
+        );
+        return false;
+    }
+    preferences.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+#[cfg(not(windows))]
+fn system_high_contrast_enabled() -> bool {
+    false
+}
+
 // Winit's closure API keeps startup and shutdown handling compact; the newer
 // ApplicationHandler migration can be done independently of terminal security.
 #[allow(deprecated)]
 fn main() -> Result<()> {
+    let started_at = Instant::now();
     let args = Args::parse();
     let event_loop = EventLoop::<()>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -180,7 +1135,8 @@ fn main() -> Result<()> {
             Window::default_attributes()
                 .with_title("Rusmux")
                 .with_window_icon(Some(icon))
-                .with_inner_size(LogicalSize::new(1024.0, 700.0)),
+                .with_inner_size(LogicalSize::new(1024.0, 700.0))
+                .with_visible(false),
         )?,
     );
     let renderer = renderer::Renderer::new(window.clone(), window.inner_size())?;
@@ -189,28 +1145,147 @@ fn main() -> Result<()> {
         eprintln!("rusmux: preferences ignored: {err:#}");
         settings::Settings::default()
     });
+    let system_high_contrast = system_high_contrast_enabled();
+    let history_path = settings_path.with_file_name("history.log");
+    let session_history = Arc::new(Mutex::new(
+        history::SessionHistory::load(&history_path).unwrap_or_else(|err| {
+            eprintln!("rusmux: local history ignored: {err:#}");
+            history::SessionHistory::default()
+        }),
+    ));
+    let history_enabled = Arc::new(AtomicBool::new(settings.local_history_enabled));
+    let workspace_path = settings_path.with_file_name("workspace.toml");
+    let workspace_restore_enabled = args.command_args.is_empty();
+    let saved_workspace = if workspace_restore_enabled {
+        match workspace::Workspace::load(&workspace_path) {
+            Ok(workspace) => workspace,
+            Err(err) => {
+                eprintln!("rusmux: workspace ignored: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let font = load_font()?;
-    let metric = measure_cell(&font, f32::from(settings.font_size));
+    let metric = measure_cell(&font[0], f32::from(settings.font_size));
     let size = window.inner_size();
     let (cols, rows) = grid_size(size, metric);
-    let (terminal, output_rx) = spawn_shell(&args, proxy.clone(), cols, rows, settings.scrollback)?;
+    let layouts = saved_workspace
+        .as_ref()
+        .map(|workspace| workspace.tabs.as_slice())
+        .unwrap_or(&[]);
+    let shell_program = args
+        .shell
+        .clone()
+        .unwrap_or_else(|| shell::detect().program);
+    let initial_title = shell::short_name(&shell_program);
+    let mut tabs = Vec::new();
+    let tab_count = layouts.len().max(1);
+    for index in 0..tab_count {
+        let command = Args {
+            shell: args.shell.clone(),
+            command_args: if index == 0 {
+                args.command_args.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        let (terminal, output_rx) = match spawn_shell(
+            &command,
+            proxy.clone(),
+            cols,
+            rows,
+            settings.scrollback,
+            HistoryCapture {
+                path: history_path.clone(),
+                enabled: history_enabled.clone(),
+                entries: session_history.clone(),
+            },
+        ) {
+            Ok(pair) => pair,
+            Err(err) if index == 0 => return Err(err),
+            Err(err) => {
+                eprintln!("rusmux: could not restore remaining workspace tabs: {err:#}");
+                break;
+            }
+        };
+        let layout = layouts.get(index);
+        tabs.push(TerminalTab {
+            terminal,
+            output_rx,
+            title: initial_title.clone(),
+            custom_title: layout.and_then(|layout| layout.custom_title.clone()),
+            split_ratio: layout.map_or(0.5, |layout| layout.split_ratio),
+            right: None,
+        });
+        if layout.is_some_and(|layout| layout.split) {
+            let pane_width =
+                split_right_width(size.width, layout.map_or(0.5, |layout| layout.split_ratio));
+            let (pane_cols, pane_rows) =
+                grid_size(PhysicalSize::new(pane_width, size.height), metric);
+            match spawn_shell(
+                &Args {
+                    shell: args.shell.clone(),
+                    command_args: Vec::new(),
+                },
+                proxy.clone(),
+                pane_cols,
+                pane_rows,
+                settings.scrollback,
+                HistoryCapture {
+                    path: history_path.clone(),
+                    enabled: history_enabled.clone(),
+                    entries: session_history.clone(),
+                },
+            ) {
+                Ok((terminal, output_rx)) => {
+                    tabs[index].right = Some(TerminalPane {
+                        terminal,
+                        output_rx,
+                        title: initial_title.clone(),
+                    });
+                }
+                Err(err) => eprintln!("rusmux: could not restore split pane: {err:#}"),
+            }
+        }
+    }
+    for tab in &mut tabs {
+        if let Some(right) = &mut tab.right {
+            let left_size =
+                PhysicalSize::new(split_left_width(size.width, tab.split_ratio), size.height);
+            let right_size =
+                PhysicalSize::new(split_right_width(size.width, tab.split_ratio), size.height);
+            let (left_cols, left_rows) = grid_size(left_size, metric);
+            let (right_cols, right_rows) = grid_size(right_size, metric);
+            resize_terminal(&mut tab.terminal, left_cols, left_rows, left_size);
+            resize_terminal(&mut right.terminal, right_cols, right_rows, right_size);
+        }
+    }
+    if tabs.is_empty() {
+        bail!("could not start a terminal for the restored workspace");
+    }
+    let active_tab = saved_workspace
+        .as_ref()
+        .map_or(0, |workspace| workspace.active_tab.min(tabs.len() - 1));
+    let active_right_pane = saved_workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.active_right_pane && tabs[active_tab].right.is_some());
     let clipboard = arboard::Clipboard::new().ok();
     let mut app = App {
         window,
         renderer,
         framebuffer: Vec::new(),
-        tabs: vec![TerminalTab {
-            terminal,
-            output_rx,
-            title: "Shell 1".into(),
-            right: None,
-        }],
-        active_tab: 0,
-        active_right_pane: false,
+        tabs,
+        active_tab,
+        active_right_pane,
         default_shell: args.shell.clone(),
+        default_tab_title: initial_title,
+        mouse_down: None,
         proxy,
         font,
         scale_context: ScaleContext::new(),
+        shape_context: ShapeContext::new(),
         glyph_cache: HashMap::new(),
         metric,
         modifiers: ModifiersState::empty(),
@@ -221,23 +1296,94 @@ fn main() -> Result<()> {
         clipboard,
         cursor_position: (0.0, 0.0),
         should_exit: false,
+        dragging_split: false,
         settings,
+        system_high_contrast,
         settings_path,
+        workspace_path,
+        workspace_restore_enabled,
+        history_path,
+        history_enabled,
+        session_history,
         settings_open: false,
         settings_selection: 0,
+        working_set_status: None,
+        started_at,
+        first_frame_elapsed: None,
+        resource_panel_open: false,
+        command_blocks_open: false,
+        resource_selection: 0,
+        resource_sampled_at: None,
+        working_set_samples: HashMap::new(),
+        resource_action_status: None,
         palette_open: false,
         palette_selection: 0,
+        rename_input: None,
+        pending_paste: None,
+        search_query: None,
+        search_matches: Vec::new(),
+        search_selection: 0,
+        search_match_row: None,
+        search_performed: false,
+        history_search_query: None,
+        history_matches: Vec::new(),
+        history_selection: 0,
+        accessibility_adapter: None,
+        accessibility_tree: Arc::new(Mutex::new(accessibility::build_tree(&[], 0, false))),
+        accessibility_tab_action: Arc::new(Mutex::new(None)),
     };
     app.update_window_title();
+    app.refresh_accessibility_tree();
 
     event_loop.run(move |event, target| {
-        target.set_control_flow(ControlFlow::Wait);
+        if app.accessibility_adapter.is_none() && matches!(event, Event::NewEvents(_)) {
+            app.accessibility_adapter = Some(accesskit_winit::Adapter::with_direct_handlers(
+                target,
+                &app.window,
+                accessibility::TreeActivationHandler(app.accessibility_tree.clone()),
+                accessibility::TabActionHandler {
+                    proxy: app.proxy.clone(),
+                    pending_tab: app.accessibility_tab_action.clone(),
+                },
+                accessibility::TabActionHandler {
+                    proxy: app.proxy.clone(),
+                    pending_tab: app.accessibility_tab_action.clone(),
+                },
+            ));
+            app.window.set_visible(true);
+            app.window.request_redraw();
+        }
+        if app.resource_panel_open
+            && let Some(sampled_at) = app.resource_sampled_at
+        {
+            target.set_control_flow(ControlFlow::WaitUntil(sampled_at + Duration::from_secs(1)));
+        } else {
+            target.set_control_flow(ControlFlow::Wait);
+        }
         match event {
             Event::UserEvent(()) => {
                 let mut active_changed = false;
                 let mut any_changed = false;
+                let requested_tab = app
+                    .accessibility_tab_action
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(index) = requested_tab.filter(|index| *index < app.tabs.len()) {
+                    app.active_tab = index;
+                    app.active_right_pane = false;
+                    active_changed = true;
+                    any_changed = true;
+                }
+                let (background, foreground, _) = app.settings.colors();
                 for (index, tab) in app.tabs.iter_mut().enumerate() {
-                    let main_changed = drain_pane_output(&mut tab.terminal, &tab.output_rx);
+                    let main_changed = !tab.terminal.output_paused
+                        && drain_pane_output(
+                            &mut tab.terminal,
+                            &tab.output_rx,
+                            foreground,
+                            background,
+                        );
                     if main_changed {
                         let title = terminal_title(&tab.terminal);
                         if !title.is_empty() {
@@ -245,7 +1391,13 @@ fn main() -> Result<()> {
                         }
                     }
                     let right_changed = tab.right.as_mut().is_some_and(|pane| {
-                        let changed = drain_pane_output(&mut pane.terminal, &pane.output_rx);
+                        let changed = !pane.terminal.output_paused
+                            && drain_pane_output(
+                                &mut pane.terminal,
+                                &pane.output_rx,
+                                foreground,
+                                background,
+                            );
                         if changed {
                             let title = terminal_title(&pane.terminal);
                             if !title.is_empty() {
@@ -270,8 +1422,12 @@ fn main() -> Result<()> {
                 }
             }
             Event::WindowEvent { window_id, event } if window_id == app.window.id() => {
+                if let Some(adapter) = &mut app.accessibility_adapter {
+                    adapter.process_event(&app.window, &event);
+                }
                 match event {
                     WindowEvent::CloseRequested => {
+                        app.save_workspace();
                         for tab in &mut app.tabs {
                             *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
                             let _ = tab.terminal.child_killer.kill();
@@ -287,14 +1443,23 @@ fn main() -> Result<()> {
                         target.exit();
                     }
                     WindowEvent::Resized(size) => app.resize(size),
+                    WindowEvent::ThemeChanged(_) => {
+                        let high_contrast = system_high_contrast_enabled();
+                        if app.system_high_contrast != high_contrast {
+                            app.system_high_contrast = high_contrast;
+                            app.window.request_redraw();
+                        }
+                    }
                     WindowEvent::RedrawRequested => {
                         if let Err(err) = app.draw() {
                             eprintln!("rusmux: render error: {err:#}");
                             target.exit();
+                        } else {
+                            app.refresh_accessibility_tree();
                         }
                     }
                     WindowEvent::ModifiersChanged(mods) => app.modifiers = mods.state(),
-                    WindowEvent::Ime(Ime::Commit(text)) => app.write_input(text.as_bytes()),
+                    WindowEvent::Ime(Ime::Commit(text)) => app.commit_ime_text(&text),
                     WindowEvent::KeyboardInput { event, .. } => {
                         app.key_input(event);
                         if app.should_exit {
@@ -302,10 +1467,21 @@ fn main() -> Result<()> {
                         }
                     }
                     WindowEvent::MouseWheel { delta, .. } => {
+                        if app.command_blocks_open || app.history_search_query.is_some() {
+                            return;
+                        }
                         let amount = match delta {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
                             winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as i32,
                         };
+                        if amount != 0 {
+                            app.mouse_cell =
+                                app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
+                            let notches = (amount.unsigned_abs() as usize / 3).max(1);
+                            if app.report_mouse_wheel(amount > 0, notches) {
+                                return;
+                            }
+                        }
                         let terminal = app.active_terminal_mut();
                         terminal.scroll = (terminal.scroll + amount)
                             .clamp(0, terminal.parser.screen().scrollback_len() as i32);
@@ -317,55 +1493,161 @@ fn main() -> Result<()> {
                     }
                     WindowEvent::CursorMoved { position, .. } => {
                         app.cursor_position = (position.x, position.y);
-                        if app.tabs[app.active_tab].right.is_some() {
-                            let pane_width =
-                                app.window.inner_size().width.saturating_sub(SPLIT_GUTTER) / 2;
+                        if app.dragging_split {
+                            let width = app.window.inner_size().width;
+                            let available = width.saturating_sub(SPLIT_GUTTER).max(1);
+                            let ratio = (position.x.max(0.0) as f32 / available as f32)
+                                .clamp(workspace::MIN_SPLIT_RATIO, workspace::MAX_SPLIT_RATIO);
+                            app.tabs[app.active_tab].split_ratio = ratio;
+                            app.resize(app.window.inner_size());
+                            app.window.request_redraw();
+                            return;
+                        }
+                        if !app.command_blocks_open
+                            && app.history_search_query.is_none()
+                            && app.tabs[app.active_tab].right.is_some()
+                        {
+                            let pane_width = split_left_width(
+                                app.window.inner_size().width,
+                                app.tabs[app.active_tab].split_ratio,
+                            );
+                            let was_right_active = app.active_right_pane;
                             app.active_right_pane =
                                 position.x >= f64::from(pane_width.saturating_add(SPLIT_GUTTER));
+                            if app.active_right_pane != was_right_active {
+                                app.resume_focused_output();
+                                app.apply_efficiency_policy();
+                                app.update_window_title();
+                                app.save_workspace();
+                            }
                         }
+                        let previous_cell = app.mouse_cell;
                         app.mouse_cell = app.pixel_to_cell(position.x, position.y);
                         if app.selecting {
                             app.selection_end = Some(app.mouse_cell);
                             app.window.request_redraw();
+                        } else if app.mouse_cell != previous_cell {
+                            app.report_mouse_motion();
                         }
                     }
-                    WindowEvent::MouseInput {
-                        state,
-                        button: winit::event::MouseButton::Left,
-                        ..
-                    } => {
-                        match state {
-                            ElementState::Pressed => {
-                                if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT) {
-                                    if app.cursor_position.0
-                                        >= f64::from(
-                                            app.window.inner_size().width.saturating_sub(36),
-                                        )
-                                    {
-                                        if let Err(err) = app.open_tab(None, Vec::new()) {
-                                            eprintln!("rusmux: could not open tab: {err:#}");
-                                        }
-                                    } else {
-                                        let width = app.window.inner_size().width;
-                                        let index = app.first_visible_tab(width)
-                                            + (app.cursor_position.0 as u32 / TAB_WIDTH) as usize;
-                                        let index = index.min(app.tabs.len() - 1);
-                                        app.activate_tab(index);
-                                    }
-                                    app.window.request_redraw();
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        if state == ElementState::Released
+                            && button == winit::event::MouseButton::Left
+                            && app.dragging_split
+                        {
+                            app.dragging_split = false;
+                            app.save_workspace();
+                        }
+                        if app.modal_overlay_open() {
+                            return;
+                        }
+                        let Some(code) = (match button {
+                            winit::event::MouseButton::Left => Some(0u8),
+                            winit::event::MouseButton::Middle => Some(1),
+                            winit::event::MouseButton::Right => Some(2),
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        let is_left = code == 0;
+                        app.mouse_cell =
+                            app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
+                        if is_left && state == ElementState::Pressed {
+                            if app.tabs[app.active_tab].right.is_some()
+                                && app.cursor_position.1 >= f64::from(TAB_BAR_HEIGHT)
+                            {
+                                let split_x = split_left_width(
+                                    app.window.inner_size().width,
+                                    app.tabs[app.active_tab].split_ratio,
+                                );
+                                let x = app.cursor_position.0.max(0.0) as u32;
+                                if x >= split_x.saturating_sub(6)
+                                    && x <= split_x.saturating_add(SPLIT_GUTTER + 6)
+                                {
+                                    app.dragging_split = true;
                                     return;
                                 }
-                                app.selecting = true;
-                                app.selection_start = Some(app.mouse_cell);
-                                app.selection_end = Some(app.mouse_cell);
                             }
-                            ElementState::Released => app.selecting = false,
+                            if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT) {
+                                let width = app.window.inner_size().width;
+                                let tab_controls_x = width.saturating_sub(TAB_CONTROLS_WIDTH);
+                                if app.cursor_position.0 >= f64::from(width.saturating_sub(36)) {
+                                    if let Err(err) = app.open_tab(None, Vec::new(), None) {
+                                        eprintln!("rusmux: could not open tab: {err:#}");
+                                    }
+                                } else if app.cursor_position.0 < f64::from(tab_controls_x) {
+                                    let index = app.first_visible_tab(width)
+                                        + (app.cursor_position.0 as u32 / TAB_WIDTH) as usize;
+                                    let index = index.min(app.tabs.len() - 1);
+                                    app.activate_tab(index);
+                                }
+                                app.window.request_redraw();
+                                return;
+                            }
+                            if (app.modifiers.control_key() || app.modifiers.super_key())
+                                && let Some(uri) = hyperlink_at(
+                                    app.active_terminal(),
+                                    app.mouse_cell.0,
+                                    app.mouse_cell.1,
+                                )
+                            {
+                                if let Err(err) = open_hyperlink(&uri) {
+                                    eprintln!("rusmux: could not open hyperlink: {err:#}");
+                                }
+                                return;
+                            }
+                        }
+                        if app.pointer_in_active_terminal() && !app.modifiers.shift_key() {
+                            let (mode, _) = app.mouse_protocol();
+                            if mode != MouseProtocolMode::None {
+                                let bits = mouse_modifier_bits(app.modifiers);
+                                match state {
+                                    ElementState::Pressed => {
+                                        if app.mouse_down.is_none() {
+                                            app.mouse_down = Some(code);
+                                            let _ = app.send_mouse_report(code + bits, false);
+                                        }
+                                        return;
+                                    }
+                                    ElementState::Released => {
+                                        let was_down = app.mouse_down == Some(code);
+                                        if was_down {
+                                            app.mouse_down = None;
+                                        }
+                                        if was_down && mode != MouseProtocolMode::Press {
+                                            let _ = app.send_mouse_report(code + bits, true);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if is_left {
+                            match state {
+                                ElementState::Pressed => {
+                                    app.selecting = true;
+                                    app.selection_start = Some(app.mouse_cell);
+                                    app.selection_end = Some(app.mouse_cell);
+                                }
+                                ElementState::Released => app.selecting = false,
+                            }
                         }
                         app.window.request_redraw();
                     }
-                    WindowEvent::Focused(false) => app.modifiers = ModifiersState::empty(),
+                    WindowEvent::Focused(false) => {
+                        app.modifiers = ModifiersState::empty();
+                        app.mouse_down = None;
+                    }
                     _ => {}
                 }
+            }
+            Event::AboutToWait
+                if app.resource_panel_open
+                    && app
+                        .resource_sampled_at
+                        .is_some_and(|sampled| sampled.elapsed() >= Duration::from_secs(1)) =>
+            {
+                app.window.request_redraw();
             }
             _ => {}
         }
@@ -383,12 +1665,17 @@ fn application_icon() -> Result<Icon> {
         .map_err(|e| anyhow::anyhow!("creating Rusmux window icon: {e}"))
 }
 
+fn default_shell_program() -> Option<String> {
+    Some(shell::detect().program)
+}
+
 fn spawn_shell(
     args: &Args,
     proxy: EventLoopProxy<()>,
     cols: u16,
     rows: u16,
     scrollback: usize,
+    history_capture: HistoryCapture,
 ) -> Result<(Terminal, Receiver<Vec<u8>>)> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -399,7 +1686,7 @@ fn spawn_shell(
             pixel_height: 0,
         })
         .context("opening pseudoterminal")?;
-    let shell = args.shell.clone().or_else(|| std::env::var("SHELL").ok());
+    let shell = args.shell.clone().or_else(default_shell_program);
     let mut command = shell
         .as_deref()
         .map(CommandBuilder::new)
@@ -415,6 +1702,7 @@ fn spawn_shell(
         .slave
         .spawn_command(command)
         .context("starting shell")?;
+    let process_id = child.process_id();
     let child_killer = child.clone_killer();
     drop(pair.slave);
     let reader = pair
@@ -443,23 +1731,41 @@ fn spawn_shell(
             *wait_alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
         })
         .context("starting shell watcher")?;
+    let callbacks = TerminalCallbacks {
+        history_path: Some(history_capture.path.clone()),
+        history_enabled: history_capture.enabled.clone(),
+        session_history: history_capture.entries.clone(),
+        ..TerminalCallbacks::default()
+    };
+    let links = callbacks.links.clone();
+    let command_blocks = callbacks.command_blocks.clone();
     let parser = vt100::Parser::new_with_callbacks(
         NonZeroU16::new(rows).context("zero terminal rows")?,
         NonZeroU16::new(cols).context("zero terminal columns")?,
         scrollback,
-        TerminalCallbacks::default(),
+        callbacks,
     );
     Ok((
         Terminal {
             parser,
+            links,
+            command_blocks,
             graphics: graphics::KittyGraphics::default(),
             writer,
             master: pair.master,
             cols,
             rows,
+            scrollback,
             scroll: 0,
             alive,
             child_killer,
+            process_id,
+            output_paused: false,
+            parser_failed: false,
+            query_pending: Vec::new(),
+            history_path: history_capture.path,
+            history_enabled: history_capture.enabled,
+            session_history: history_capture.entries,
         },
         output_rx,
     ))
@@ -488,14 +1794,171 @@ fn read_pty(
     }
 }
 
-fn drain_pane_output(terminal: &mut Terminal, output_rx: &Receiver<Vec<u8>>) -> bool {
+fn terminal_query_responses(
+    terminal: &mut Terminal,
+    chunk: &[u8],
+    foreground: u32,
+    background: u32,
+) -> Vec<u8> {
+    const MAX_QUERY_PENDING: usize = 256;
+    terminal.query_pending.extend_from_slice(chunk);
+    let (cursor_row, cursor_col) = terminal.parser.screen().cursor_position();
+    let cols = terminal.cols;
+    let rows = terminal.rows;
+    let pending = &mut terminal.query_pending;
+    let mut responses = Vec::new();
+    let mut index = 0;
+    while index < pending.len() {
+        if pending[index] != 0x1b {
+            index += 1;
+            continue;
+        }
+        if index + 1 >= pending.len() {
+            break;
+        }
+        match pending[index + 1] {
+            b'[' => {
+                let mut end = index + 2;
+                while end < pending.len() && !(0x40..=0x7e).contains(&pending[end]) {
+                    end += 1;
+                }
+                if end >= pending.len() {
+                    break;
+                }
+                let params = &pending[index + 2..end];
+                match (pending[end], params) {
+                    (b'n', b"6") => {
+                        responses.extend_from_slice(
+                            format!("\x1b[{};{}R", cursor_row + 1, cursor_col + 1).as_bytes(),
+                        );
+                    }
+                    (b'n', b"5") => responses.extend_from_slice(b"\x1b[0n"),
+                    (b'c', b"") | (b'c', b"0") => responses.extend_from_slice(b"\x1b[?1;2c"),
+                    (b'c', b">") | (b'c', b">0") => responses.extend_from_slice(b"\x1b[>0;276;0c"),
+                    (b't', b"18") => {
+                        responses.extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+                    }
+                    _ => {}
+                }
+                index = end + 1;
+            }
+            b']' => {
+                let mut end = index + 2;
+                let mut terminator = None;
+                while end < pending.len() {
+                    if pending[end] == 0x07 {
+                        terminator = Some((end, end + 1));
+                        break;
+                    }
+                    if pending[end] == 0x1b {
+                        if end + 1 >= pending.len() {
+                            break;
+                        }
+                        if pending[end + 1] == b'\\' {
+                            terminator = Some((end, end + 2));
+                            break;
+                        }
+                    }
+                    end += 1;
+                }
+                let Some((body_end, next)) = terminator else {
+                    break;
+                };
+                let body = &pending[index + 2..body_end];
+                if let Some(separator) = body.iter().position(|byte| *byte == b';') {
+                    let code = &body[..separator];
+                    let rest = &body[separator + 1..];
+                    if rest == b"?" {
+                        let color = match code {
+                            b"10" | b"12" => Some(foreground),
+                            b"11" => Some(background),
+                            _ => None,
+                        };
+                        if let (Some(color), Ok(code_text)) = (color, std::str::from_utf8(code)) {
+                            let red = (color >> 16) & 0xff;
+                            let green = (color >> 8) & 0xff;
+                            let blue = color & 0xff;
+                            responses.extend_from_slice(
+                                format!(
+                                    "\x1b]{};rgb:{red:02x}{red:02x}/{green:02x}{green:02x}/{blue:02x}{blue:02x}\x1b\\",
+                                    code_text
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                    }
+                }
+                index = next;
+            }
+            _ => index += 1,
+        }
+    }
+    if index > 0 {
+        pending.drain(..index);
+    }
+    if pending.len() > MAX_QUERY_PENDING {
+        let excess = pending.len() - MAX_QUERY_PENDING;
+        pending.drain(..excess);
+    }
+    responses
+}
+
+fn drain_pane_output(
+    terminal: &mut Terminal,
+    output_rx: &Receiver<Vec<u8>>,
+    foreground: u32,
+    background: u32,
+) -> bool {
     let mut changed = false;
     for _ in 0..PTY_QUEUE_CHUNKS {
         match output_rx.try_recv() {
             Ok(bytes) => {
-                terminal.parser.process(&bytes);
-                let (row, col) = terminal.parser.screen().cursor_position();
-                terminal.graphics.feed(&bytes, col, row);
+                if terminal.parser_failed {
+                    continue;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    terminal.parser.process(&bytes);
+                    let (row, col) = terminal.parser.screen().cursor_position();
+                    terminal.graphics.feed(&bytes, col, row);
+                }));
+                if result.is_err() {
+                    terminal.parser_failed = true;
+                    terminal.parser = vt100::Parser::new_with_callbacks(
+                        NonZeroU16::new(terminal.rows).unwrap_or(NonZeroU16::MIN),
+                        NonZeroU16::new(terminal.cols).unwrap_or(NonZeroU16::MIN),
+                        terminal.scrollback,
+                        TerminalCallbacks {
+                            title: Mutex::new(String::new()),
+                            links: terminal.links.clone(),
+                            command_blocks: terminal.command_blocks.clone(),
+                            history_path: Some(terminal.history_path.clone()),
+                            history_enabled: terminal.history_enabled.clone(),
+                            session_history: terminal.session_history.clone(),
+                        },
+                    );
+                    terminal.graphics = graphics::KittyGraphics::default();
+                    terminal.scroll = 0;
+                    {
+                        let mut links = terminal.links.lock().unwrap_or_else(|e| e.into_inner());
+                        links.line_offset = 0;
+                        links.active = None;
+                        links.spans.clear();
+                    }
+                    *terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    let _ = terminal.child_killer.kill();
+                    eprintln!("rusmux: terminal parser failed; its shell was terminated");
+                } else {
+                    let responses =
+                        terminal_query_responses(terminal, &bytes, foreground, background);
+                    if !responses.is_empty()
+                        && let Err(err) = terminal
+                            .writer
+                            .write_all(&responses)
+                            .and_then(|_| terminal.writer.flush())
+                    {
+                        eprintln!("rusmux: PTY query response failed: {err}");
+                    }
+                }
                 changed = true;
             }
             Err(_) => break,
@@ -505,14 +1968,46 @@ fn drain_pane_output(terminal: &mut Terminal, output_rx: &Receiver<Vec<u8>>) -> 
 }
 
 fn terminal_title(terminal: &Terminal) -> String {
-    sanitize_window_title(
-        &terminal
-            .parser
-            .callbacks()
-            .title
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-    )
+    if terminal.parser_failed {
+        return "Shell failed".into();
+    }
+    let raw = terminal
+        .parser
+        .callbacks()
+        .title
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    concise_tab_title(&raw)
+}
+
+fn terminal_accessible_text(terminal: &mut Terminal) -> String {
+    let cols = terminal.cols;
+    let scroll = terminal.scroll.max(0) as usize;
+    let screen = terminal.parser.screen_mut();
+    let previous_scroll = screen.scrollback();
+    screen.set_scrollback(scroll);
+    let mut text = String::new();
+    for (index, row) in screen.rows(0, cols).enumerate() {
+        if index > 0 {
+            if text.len() == MAX_ACCESSIBLE_TEXT_BYTES {
+                break;
+            }
+            text.push('\n');
+        }
+        let row = row.trim_end();
+        let remaining = MAX_ACCESSIBLE_TEXT_BYTES.saturating_sub(text.len());
+        let mut end = row.len().min(remaining);
+        while !row.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.push_str(&row[..end]);
+        if end < row.len() {
+            break;
+        }
+    }
+    screen.set_scrollback(previous_scroll);
+    text
 }
 
 fn resize_terminal(terminal: &mut Terminal, cols: u16, rows: u16, pixels: PhysicalSize<u32>) {
@@ -557,14 +2052,54 @@ impl App {
         }
     }
 
+    fn tab_base_title(&self, index: usize) -> String {
+        let tab = &self.tabs[index];
+        let raw = tab.custom_title.as_deref().unwrap_or(&tab.title);
+        concise_tab_title(raw)
+    }
+
+    fn tab_display_names(&self) -> Vec<String> {
+        let bases: Vec<String> = (0..self.tabs.len())
+            .map(|index| self.tab_base_title(index))
+            .collect();
+        unique_tab_names(&bases)
+    }
+
     fn update_window_title(&self) {
-        let tab = &self.tabs[self.active_tab];
-        let title = if self.active_right_pane {
-            tab.right.as_ref().map_or(&tab.title, |pane| &pane.title)
+        let names = self.tab_display_names();
+        let title = names
+            .get(self.active_tab)
+            .map(String::as_str)
+            .unwrap_or("terminal");
+        self.window.set_title(&format!("{title} — RusmuX"));
+    }
+
+    fn commit_ime_text(&mut self, text: &str) {
+        if self.pending_paste.is_some()
+            || self.settings_open
+            || self.resource_panel_open
+            || self.command_blocks_open
+            || self.history_search_query.is_some()
+            || self.palette_open
+        {
+            return;
+        }
+        if let Some(input) = &mut self.rename_input {
+            append_sanitized_text(input, text, 64);
+        } else if let Some(query) = &mut self.search_query {
+            append_sanitized_text(query, text, 128);
+            self.search_matches.clear();
+            self.search_selection = 0;
+            self.search_match_row = None;
+            self.search_performed = false;
+        } else if let Some(query) = &mut self.history_search_query {
+            append_sanitized_text(query, text, 128);
+            self.refresh_history_matches();
         } else {
-            &tab.title
-        };
-        self.window.set_title(&format!("{title} — Rusmux"));
+            self.write_input(text.as_bytes());
+            return;
+        }
+        self.window.request_redraw();
     }
 
     fn activate_tab(&mut self, index: usize) {
@@ -574,26 +2109,38 @@ impl App {
             self.selection_start = None;
             self.selection_end = None;
             self.selecting = false;
+            self.resume_focused_output();
+            self.apply_efficiency_policy();
             self.update_window_title();
+            self.save_workspace();
             self.window.request_redraw();
         }
     }
 
     fn first_visible_tab(&self, width: u32) -> usize {
-        let capacity = (width.saturating_sub(36) / TAB_WIDTH).max(1) as usize;
+        let capacity = (width.saturating_sub(TAB_CONTROLS_WIDTH) / TAB_WIDTH).max(1) as usize;
         self.active_tab.saturating_add(1).saturating_sub(capacity)
     }
 
-    fn open_tab(&mut self, program: Option<String>, args: Vec<String>) -> Result<()> {
+    fn open_tab(
+        &mut self,
+        program: Option<String>,
+        args: Vec<String>,
+        title: Option<String>,
+    ) -> Result<()> {
         if self.tabs.len() >= MAX_TERMINAL_TABS {
             bail!("this window already has the maximum of {MAX_TERMINAL_TABS} tabs");
         }
         let size = self.window.inner_size();
         let (cols, rows) = grid_size(size, self.metric);
+        let program = program.map(resolve_program);
+        let explicit_title = title.and_then(|title| normalize_tab_name(&title));
+        let tab_title = explicit_title
+            .clone()
+            .or_else(|| program.as_deref().map(shell::short_name))
+            .unwrap_or_else(|| self.default_tab_title.clone());
         let command = Args {
-            shell: program
-                .map(resolve_program)
-                .or_else(|| self.default_shell.clone()),
+            shell: program.or_else(|| self.default_shell.clone()),
             command_args: args,
         };
         let (terminal, output_rx) = spawn_shell(
@@ -602,11 +2149,18 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
+            HistoryCapture {
+                path: self.history_path.clone(),
+                enabled: self.history_enabled.clone(),
+                entries: self.session_history.clone(),
+            },
         )?;
         self.tabs.push(TerminalTab {
             terminal,
             output_rx,
-            title: format!("Shell {}", self.tabs.len() + 1),
+            title: tab_title,
+            custom_title: explicit_title,
+            split_ratio: 0.5,
             right: None,
         });
         self.activate_tab(self.tabs.len() - 1);
@@ -629,8 +2183,10 @@ impl App {
                 .unwrap_or_else(|e| e.into_inner()) = false;
             let _ = pane.terminal.child_killer.kill();
             self.active_right_pane = false;
+            self.apply_efficiency_policy();
             let size = self.window.inner_size();
             self.resize(size);
+            self.save_workspace();
             self.window.request_redraw();
             return;
         }
@@ -646,6 +2202,7 @@ impl App {
                     .unwrap_or_else(|e| e.into_inner()) = false;
                 let _ = right.terminal.child_killer.kill();
             }
+            self.save_workspace();
             self.should_exit = true;
             return;
         }
@@ -677,7 +2234,7 @@ impl App {
             bail!("this first split layout supports two panes per tab");
         }
         let size = self.window.inner_size();
-        let pane_width = size.width.saturating_sub(SPLIT_GUTTER) / 2;
+        let pane_width = split_right_width(size.width, tab.split_ratio);
         let (cols, rows) = grid_size(PhysicalSize::new(pane_width, size.height), self.metric);
         let command = Args {
             shell: self.default_shell.clone(),
@@ -689,18 +2246,27 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
+            HistoryCapture {
+                path: self.history_path.clone(),
+                enabled: self.history_enabled.clone(),
+                entries: self.session_history.clone(),
+            },
         )?;
         let tab = &mut self.tabs[self.active_tab];
         tab.right = Some(TerminalPane {
             terminal,
             output_rx,
-            title: "Split shell".into(),
+            title: self.default_tab_title.clone(),
         });
         self.active_right_pane = true;
         self.selection_start = None;
         self.selection_end = None;
-        self.selecting = false;
         self.resize(size);
+        self.save_workspace();
+        self.selecting = false;
+        self.apply_efficiency_policy();
+        self.resize(size);
+        self.save_workspace();
         self.window.request_redraw();
         Ok(())
     }
@@ -711,7 +2277,41 @@ impl App {
             self.selection_start = None;
             self.selection_end = None;
             self.selecting = false;
+            self.resume_focused_output();
+            self.apply_efficiency_policy();
             self.update_window_title();
+            self.save_workspace();
+            self.window.request_redraw();
+        }
+    }
+
+    fn resume_focused_output(&mut self) {
+        let (background, foreground, _) = self.settings.colors();
+        let changed = {
+            let tab = &mut self.tabs[self.active_tab];
+            if self.active_right_pane {
+                if let Some(right) = &mut tab.right {
+                    resume_terminal_output(
+                        &mut right.terminal,
+                        &right.output_rx,
+                        &mut right.title,
+                        foreground,
+                        background,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                resume_terminal_output(
+                    &mut tab.terminal,
+                    &tab.output_rx,
+                    &mut tab.title,
+                    foreground,
+                    background,
+                )
+            }
+        };
+        if changed {
             self.window.request_redraw();
         }
     }
@@ -722,6 +2322,308 @@ impl App {
         }
     }
 
+    fn save_workspace(&self) {
+        if !self.workspace_restore_enabled {
+            return;
+        }
+        let workspace = workspace::Workspace {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| workspace::WorkspaceTab {
+                    custom_title: tab.custom_title.clone(),
+                    split: tab.right.is_some(),
+                    split_ratio: tab.split_ratio,
+                })
+                .collect(),
+            active_tab: self.active_tab,
+            active_right_pane: self.active_right_pane,
+        };
+        if let Err(err) = workspace.save(&self.workspace_path) {
+            eprintln!("rusmux: could not save workspace: {err:#}");
+        }
+    }
+
+    fn apply_efficiency_policy(&self) {
+        if !cfg!(windows) {
+            return;
+        }
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            apply_process_efficiency(
+                tab.terminal.process_id,
+                should_throttle_child(
+                    self.settings.efficiency_mode,
+                    tab.terminal.output_paused,
+                    tab_index != self.active_tab || self.active_right_pane,
+                ),
+                *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            if let Some(right) = &tab.right {
+                apply_process_efficiency(
+                    right.terminal.process_id,
+                    should_throttle_child(
+                        self.settings.efficiency_mode,
+                        right.terminal.output_paused,
+                        tab_index != self.active_tab || !self.active_right_pane,
+                    ),
+                    *right
+                        .terminal
+                        .alive
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+        }
+    }
+
+    fn trim_inactive_working_sets(&mut self) {
+        let mut candidates = 0;
+        let mut trimmed = 0;
+        let mut failed = 0;
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            let is_active = tab_index == self.active_tab && !self.active_right_pane;
+            trim_terminal_working_set(
+                &tab.terminal,
+                is_active,
+                &mut candidates,
+                &mut trimmed,
+                &mut failed,
+            );
+            if let Some(right) = &tab.right {
+                let is_active = tab_index == self.active_tab && self.active_right_pane;
+                trim_terminal_working_set(
+                    &right.terminal,
+                    is_active,
+                    &mut candidates,
+                    &mut trimmed,
+                    &mut failed,
+                );
+            }
+        }
+        self.working_set_status = Some(if candidates == 0 {
+            "no live inactive shells".into()
+        } else {
+            format!("trim requested for {trimmed}; {failed} failed")
+        });
+        self.window.request_redraw();
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent) {
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.search_query = None;
+                self.search_match_row = None;
+                self.search_performed = false;
+            }
+            Key::Named(NamedKey::Enter) => self.search_next_match(),
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(query) = &mut self.search_query {
+                    query.pop();
+                    self.search_matches.clear();
+                    self.search_selection = 0;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                }
+            }
+            Key::Character(ref text)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(query) = &mut self.search_query {
+                    append_sanitized_text(query, text, 128);
+                    self.search_matches.clear();
+                    self.search_selection = 0;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn open_history_search(&mut self) {
+        self.history_search_query = Some(String::new());
+        self.refresh_history_matches();
+    }
+
+    fn refresh_history_matches(&mut self) {
+        let query = self.history_search_query.as_deref().unwrap_or_default();
+        self.history_matches = self
+            .session_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .search(query);
+        self.history_selection = 0;
+    }
+
+    fn refresh_accessibility_tree(&mut self) {
+        let tab_names = self.tab_display_names();
+        let tabs = self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .map(|(index, tab)| {
+                let tab_name = &tab_names[index];
+                let mut panes = vec![accessibility::AccessiblePane {
+                    name: format!("{tab_name} terminal"),
+                    text: terminal_accessible_text(&mut tab.terminal),
+                }];
+                if let Some(right) = &mut tab.right {
+                    panes.push(accessibility::AccessiblePane {
+                        name: format!("{tab_name} split terminal"),
+                        text: terminal_accessible_text(&mut right.terminal),
+                    });
+                }
+                accessibility::AccessibleTab {
+                    name: tab_name.clone(),
+                    panes,
+                }
+            })
+            .collect::<Vec<_>>();
+        let tree = accessibility::build_tree(&tabs, self.active_tab, self.active_right_pane);
+        *self
+            .accessibility_tree
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = tree.clone();
+        if let Some(adapter) = &mut self.accessibility_adapter {
+            adapter.update_if_active(|| tree);
+        }
+    }
+
+    fn handle_history_search_key(&mut self, event: &KeyEvent) {
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.history_search_query = None,
+            Key::Named(NamedKey::ArrowUp) => {
+                self.history_selection = self.history_selection.saturating_sub(1)
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.history_selection =
+                    (self.history_selection + 1).min(self.history_matches.len().saturating_sub(1))
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(query) = &mut self.history_search_query {
+                    query.pop();
+                    self.refresh_history_matches();
+                }
+            }
+            Key::Named(NamedKey::Delete)
+                if self.modifiers.control_key() && self.modifiers.shift_key() =>
+            {
+                let result = self
+                    .session_history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear(&self.history_path);
+                if let Err(err) = result {
+                    eprintln!("rusmux: could not clear local session history: {err:#}");
+                }
+                self.refresh_history_matches();
+            }
+            Key::Character(ref text)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(query) = &mut self.history_search_query {
+                    append_sanitized_text(query, text, 128);
+                    self.refresh_history_matches();
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn search_next_match(&mut self) {
+        let query = self.search_query.clone().unwrap_or_default();
+        if query.is_empty() {
+            self.search_matches.clear();
+            self.search_match_row = None;
+            self.search_performed = true;
+            return;
+        }
+        self.search_matches = find_terminal_matches(self.active_terminal_mut(), &query);
+        self.search_performed = true;
+        if self.search_matches.is_empty() {
+            self.search_selection = 0;
+            self.search_match_row = None;
+            return;
+        }
+        self.search_selection %= self.search_matches.len();
+        let target_row = self.search_matches[self.search_selection];
+        self.search_selection = (self.search_selection + 1) % self.search_matches.len();
+        self.search_match_row = Some(target_row);
+
+        let terminal = self.active_terminal_mut();
+        let screen = terminal.parser.screen_mut();
+        let scrollback_len = screen.scrollback_len();
+        let view_rows = usize::from(screen.size().0.get());
+        let desired_top = target_row.saturating_sub(view_rows / 3);
+        terminal.scroll = scrollback_len.saturating_sub(desired_top) as i32;
+        screen.set_scrollback(terminal.scroll as usize);
+    }
+
+    fn handle_paste_confirmation_key(&mut self, event: &KeyEvent) {
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.pending_paste = None,
+            Key::Named(NamedKey::Enter) => {
+                if let Some(text) = self.pending_paste.take() {
+                    self.send_paste(&text);
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn refresh_resource_samples(&mut self) {
+        let now = Instant::now();
+        if self
+            .resource_sampled_at
+            .is_some_and(|sampled| now.duration_since(sampled) < Duration::from_secs(1))
+        {
+            return;
+        }
+
+        let mut samples = HashMap::new();
+        for tab in &self.tabs {
+            sample_terminal_working_set(&tab.terminal, &self.working_set_samples, &mut samples);
+            if let Some(right) = &tab.right {
+                sample_terminal_working_set(
+                    &right.terminal,
+                    &self.working_set_samples,
+                    &mut samples,
+                );
+            }
+        }
+        self.working_set_samples = samples;
+        self.resource_sampled_at = Some(now);
+    }
+
+    fn resource_lines(&self) -> (Vec<String>, u64) {
+        let mut lines = Vec::new();
+        let mut total_bytes = 0;
+        for tab in &self.tabs {
+            let tab_title = tab.custom_title.as_deref().unwrap_or(&tab.title);
+            let left_label = if tab.right.is_some() {
+                format!("{tab_title} / left")
+            } else {
+                tab_title.to_owned()
+            };
+            let (line, bytes) = resource_row(&self.working_set_samples, &left_label, &tab.terminal);
+            lines.push(line);
+            total_bytes += bytes.unwrap_or(0);
+            if let Some(right) = &tab.right {
+                let (line, bytes) = resource_row(
+                    &self.working_set_samples,
+                    &format!("{tab_title} / right"),
+                    &right.terminal,
+                );
+                lines.push(line);
+                total_bytes += bytes.unwrap_or(0);
+            }
+        }
+        (lines, total_bytes)
+    }
+
     fn adjust_setting(&mut self, direction: i8) {
         match self.settings_selection {
             0 => {
@@ -730,7 +2632,7 @@ impl App {
                     .font_size
                     .saturating_add_signed(direction)
                     .clamp(10, 32);
-                self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
+                self.metric = measure_cell(&self.font[0], f32::from(self.settings.font_size));
                 self.glyph_cache.clear();
                 let size = self.window.inner_size();
                 self.resize(size);
@@ -784,6 +2686,20 @@ impl App {
                     as usize;
                 *color = COLORS[next].into();
             }
+            6 => self.settings.high_contrast = !self.settings.high_contrast,
+            7 => {
+                self.settings.local_history_enabled = !self.settings.local_history_enabled;
+                self.history_enabled
+                    .store(self.settings.local_history_enabled, Ordering::Relaxed);
+            }
+            8 if cfg!(windows) => {
+                self.settings.efficiency_mode = !self.settings.efficiency_mode;
+                self.apply_efficiency_policy();
+            }
+            9 if cfg!(windows) => {
+                self.trim_inactive_working_sets();
+                return;
+            }
             _ => {}
         }
         self.save_settings();
@@ -800,16 +2716,193 @@ impl App {
                 self.settings_selection = self.settings_selection.saturating_sub(1)
             }
             Key::Named(NamedKey::ArrowDown) => {
-                self.settings_selection = (self.settings_selection + 1).min(5)
+                self.settings_selection =
+                    (self.settings_selection + 1).min(settings_option_count() - 1)
             }
-            Key::Named(NamedKey::ArrowLeft) => self.adjust_setting(-1),
-            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Enter) => {
+            Key::Named(NamedKey::ArrowLeft) if !cfg!(windows) || self.settings_selection != 9 => {
+                self.adjust_setting(-1)
+            }
+            Key::Named(NamedKey::ArrowRight) if !cfg!(windows) || self.settings_selection != 9 => {
                 self.adjust_setting(1)
+            }
+            Key::Named(NamedKey::Enter) => self.adjust_setting(1),
+            _ => return true,
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    fn handle_resource_key(&mut self, event: &KeyEvent) -> bool {
+        if event.state != ElementState::Pressed {
+            return true;
+        }
+        let last = self.resource_entry_count().saturating_sub(1);
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.resource_panel_open = false,
+            Key::Named(NamedKey::ArrowUp) => {
+                self.resource_selection = self.resource_selection.saturating_sub(1)
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.resource_selection = (self.resource_selection + 1).min(last)
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.resource_selection = self.resource_selection.saturating_sub(8)
+            }
+            Key::Named(NamedKey::PageDown) => {
+                self.resource_selection = (self.resource_selection + 8).min(last)
+            }
+            Key::Named(NamedKey::Home) => self.resource_selection = 0,
+            Key::Named(NamedKey::End) => self.resource_selection = last,
+            Key::Character(ref key) if key.eq_ignore_ascii_case("p") => {
+                self.toggle_resource_pause()
             }
             _ => return true,
         }
         self.window.request_redraw();
         true
+    }
+
+    fn resource_entry_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .map(|tab| if tab.right.is_some() { 2 } else { 1 })
+            .sum()
+    }
+
+    fn toggle_resource_pause(&mut self) {
+        let target = self.resource_selection;
+        let (background, foreground, _) = self.settings.colors();
+        let mut row = 0;
+        let mut status = None;
+        for (tab_index, tab) in self.tabs.iter_mut().enumerate() {
+            let left_is_active = tab_index == self.active_tab && !self.active_right_pane;
+            if row == target {
+                status = Some(toggle_resource_terminal_pause(
+                    &mut tab.terminal,
+                    &tab.output_rx,
+                    &mut tab.title,
+                    left_is_active,
+                    foreground,
+                    background,
+                ));
+                break;
+            }
+            row += 1;
+            if let Some(right) = &mut tab.right {
+                let right_is_active = tab_index == self.active_tab && self.active_right_pane;
+                if row == target {
+                    status = Some(toggle_resource_terminal_pause(
+                        &mut right.terminal,
+                        &right.output_rx,
+                        &mut right.title,
+                        right_is_active,
+                        foreground,
+                        background,
+                    ));
+                    break;
+                }
+                row += 1;
+            }
+        }
+        self.resource_action_status = status;
+        self.resource_sampled_at = None;
+        self.apply_efficiency_policy();
+        self.window.request_redraw();
+    }
+
+    fn action_shell(&self) -> shell::ShellProfile {
+        self.default_shell
+            .as_ref()
+            .map(|program| shell::ShellProfile::new(program.clone()))
+            .unwrap_or_else(shell::detect)
+    }
+
+    fn modal_overlay_open(&self) -> bool {
+        self.settings_open
+            || self.palette_open
+            || self.command_blocks_open
+            || self.resource_panel_open
+            || self.history_search_query.is_some()
+            || self.search_query.is_some()
+            || self.pending_paste.is_some()
+            || self.rename_input.is_some()
+    }
+
+    fn pointer_in_active_terminal(&self) -> bool {
+        let (x, y) = self.cursor_position;
+        if y < f64::from(TAB_BAR_HEIGHT) {
+            return false;
+        }
+        let width = self.window.inner_size().width;
+        let tab = &self.tabs[self.active_tab];
+        let (left, right) = if tab.right.is_some() {
+            let split = split_left_width(width, tab.split_ratio);
+            if self.active_right_pane {
+                (split.saturating_add(SPLIT_GUTTER), width)
+            } else {
+                (0, split)
+            }
+        } else {
+            (0, width)
+        };
+        x >= f64::from(left) && x < f64::from(right)
+    }
+
+    fn mouse_protocol(&self) -> (MouseProtocolMode, MouseProtocolEncoding) {
+        let screen = self.active_terminal().parser.screen();
+        (
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        )
+    }
+
+    fn send_mouse_report(&mut self, code: u8, release: bool) -> bool {
+        let (mode, encoding) = self.mouse_protocol();
+        if mode == MouseProtocolMode::None {
+            return false;
+        }
+        let (col, row) = self.mouse_cell;
+        let Some(bytes) = encode_mouse_event(encoding, code, col, row, release) else {
+            return false;
+        };
+        self.write_input(&bytes);
+        true
+    }
+
+    fn report_mouse_motion(&mut self) {
+        if self.dragging_split || self.selecting || self.modifiers.shift_key() {
+            return;
+        }
+        if self.modal_overlay_open() || !self.pointer_in_active_terminal() {
+            return;
+        }
+        let (mode, _) = self.mouse_protocol();
+        let code = match (mode, self.mouse_down) {
+            (MouseProtocolMode::AnyMotion, button) => button.unwrap_or(3),
+            (MouseProtocolMode::ButtonMotion, Some(button)) => button,
+            _ => return,
+        };
+        let bits = mouse_modifier_bits(self.modifiers);
+        let _ = self.send_mouse_report(code + 32 + bits, false);
+    }
+
+    fn report_mouse_wheel(&mut self, up: bool, notches: usize) -> bool {
+        if self.modifiers.shift_key()
+            || self.modal_overlay_open()
+            || !self.pointer_in_active_terminal()
+        {
+            return false;
+        }
+        let (mode, _) = self.mouse_protocol();
+        if mode == MouseProtocolMode::None {
+            return false;
+        }
+        let base = if up { 64u8 } else { 65u8 } + mouse_modifier_bits(self.modifiers);
+        let mut sent = false;
+        for _ in 0..notches.clamp(1, 10) {
+            sent |= self.send_mouse_report(base, false);
+        }
+        sent
     }
 
     fn handle_palette_key(&mut self, event: &KeyEvent) -> bool {
@@ -827,10 +2920,10 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => {
                 let action = &actions::QUICK_ACTIONS[self.palette_selection];
-                let result = self.open_tab(
-                    Some(action.program.into()),
-                    action.args.iter().map(|arg| (*arg).into()).collect(),
-                );
+                let runner = self.action_shell();
+                let args = runner.command_args(action.command_for(runner.kind));
+                let result =
+                    self.open_tab(Some(runner.program), args, Some(action.title.to_owned()));
                 if let Err(err) = result {
                     eprintln!("rusmux: could not start task: {err:#}");
                 }
@@ -842,9 +2935,38 @@ impl App {
         true
     }
 
+    fn handle_tab_rename_key(&mut self, event: &KeyEvent) {
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.rename_input = None,
+            Key::Named(NamedKey::Enter) => {
+                let input = self.rename_input.take().unwrap_or_default();
+                self.tabs[self.active_tab].custom_title = normalize_tab_name(&input);
+                self.update_window_title();
+                self.save_workspace();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(input) = &mut self.rename_input {
+                    input.pop();
+                }
+            }
+            Key::Character(ref text)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(input) = &mut self.rename_input {
+                    append_sanitized_text(input, text, MAX_TAB_NAME_CHARS);
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
     fn pixel_to_cell(&self, x: f64, y: f64) -> (u16, u16) {
         let pane_x = if self.active_right_pane {
-            self.window.inner_size().width.saturating_sub(SPLIT_GUTTER) / 2 + SPLIT_GUTTER
+            split_left_width(
+                self.window.inner_size().width,
+                self.tabs[self.active_tab].split_ratio,
+            ) + SPLIT_GUTTER
         } else {
             0
         };
@@ -870,6 +2992,17 @@ impl App {
         terminal.parser.screen_mut().set_scrollback(0);
     }
 
+    fn send_paste(&mut self, text: &str) {
+        let bracketed = self.active_terminal().parser.screen().bracketed_paste();
+        if bracketed {
+            self.write_input(b"\x1b[200~");
+        }
+        self.write_input(text.replace('\0', "").as_bytes());
+        if bracketed {
+            self.write_input(b"\x1b[201~");
+        }
+    }
+
     fn key_input(&mut self, event: KeyEvent) {
         if event.state != ElementState::Pressed {
             return;
@@ -878,12 +3011,72 @@ impl App {
         let super_key = self.modifiers.super_key();
         let command_mod = ctrl || super_key;
         let shift = self.modifiers.shift_key();
+        if self.history_search_query.is_some() {
+            self.handle_history_search_key(&event);
+            return;
+        }
+        if self.search_query.is_some() {
+            self.handle_search_key(&event);
+            return;
+        }
+        if self.pending_paste.is_some() {
+            self.handle_paste_confirmation_key(&event);
+            return;
+        }
+        if self.rename_input.is_some() {
+            self.handle_tab_rename_key(&event);
+            return;
+        }
         if self.settings_open {
             self.handle_settings_key(&event);
             return;
         }
+        if self.resource_panel_open {
+            self.handle_resource_key(&event);
+            return;
+        }
+        if self.command_blocks_open {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.command_blocks_open = false;
+                self.window.request_redraw();
+            }
+            return;
+        }
         if self.palette_open {
             self.handle_palette_key(&event);
+            return;
+        }
+        if !command_mod && !shift && matches!(event.logical_key, Key::Named(NamedKey::F2)) {
+            self.rename_input = Some(self.tab_base_title(self.active_tab));
+            self.window.request_redraw();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("f"))
+        {
+            self.search_query = Some(String::new());
+            self.search_matches.clear();
+            self.search_selection = 0;
+            self.search_match_row = None;
+            self.search_performed = false;
+            self.window.request_redraw();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
+        {
+            self.command_blocks_open = true;
+            self.window.request_redraw();
+            return;
+        }
+        if command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("h"))
+        {
+            self.open_history_search();
+            self.window.request_redraw();
             return;
         }
         if command_mod && matches!(event.logical_key, Key::Character(ref c) if c == ",") {
@@ -900,11 +3093,22 @@ impl App {
             self.window.request_redraw();
             return;
         }
+        if cfg!(windows)
+            && command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("r"))
+        {
+            self.resource_panel_open = true;
+            self.resource_selection = 0;
+            self.resource_sampled_at = None;
+            self.window.request_redraw();
+            return;
+        }
         if command_mod
             && shift
             && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("t"))
         {
-            if let Err(err) = self.open_tab(None, Vec::new()) {
+            if let Err(err) = self.open_tab(None, Vec::new(), None) {
                 eprintln!("rusmux: could not open tab: {err:#}");
             }
             return;
@@ -974,13 +3178,11 @@ impl App {
                 .as_mut()
                 .and_then(|clip| clip.get_text().ok())
         {
-            let bracketed = self.active_terminal().parser.screen().bracketed_paste();
-            if bracketed {
-                self.write_input(b"\x1b[200~");
-            }
-            self.write_input(text.replace('\0', "").as_bytes());
-            if bracketed {
-                self.write_input(b"\x1b[201~");
+            if is_multiline_paste(&text) {
+                self.pending_paste = Some(text);
+                self.window.request_redraw();
+            } else {
+                self.send_paste(&text);
             }
             return;
         }
@@ -997,17 +3199,20 @@ impl App {
                 return;
             }
         }
+        if let Key::Named(named) = &event.logical_key
+            && let Some(sequence) = cursor_key_bytes(
+                named,
+                self.active_terminal().parser.screen().application_cursor(),
+            )
+        {
+            self.write_input(sequence);
+            return;
+        }
         let bytes: &[u8] = match event.logical_key {
             Key::Named(NamedKey::Enter) => b"\r",
             Key::Named(NamedKey::Backspace) => b"\x7f",
             Key::Named(NamedKey::Tab) => b"\t",
             Key::Named(NamedKey::Escape) => b"\x1b",
-            Key::Named(NamedKey::ArrowUp) => b"\x1b[A",
-            Key::Named(NamedKey::ArrowDown) => b"\x1b[B",
-            Key::Named(NamedKey::ArrowRight) => b"\x1b[C",
-            Key::Named(NamedKey::ArrowLeft) => b"\x1b[D",
-            Key::Named(NamedKey::Home) => b"\x1b[H",
-            Key::Named(NamedKey::End) => b"\x1b[F",
             Key::Named(NamedKey::Delete) => b"\x1b[3~",
             Key::Named(NamedKey::Insert) => b"\x1b[2~",
             Key::Named(NamedKey::PageUp) => b"\x1b[5~",
@@ -1031,11 +3236,14 @@ impl App {
         }
         for tab in &mut self.tabs {
             if let Some(right) = tab.right.as_mut() {
-                let pane_width = size.width.saturating_sub(SPLIT_GUTTER) / 2;
-                let pane_size = PhysicalSize::new(pane_width, size.height);
-                let (cols, rows) = grid_size(pane_size, self.metric);
-                resize_terminal(&mut tab.terminal, cols, rows, pane_size);
-                resize_terminal(&mut right.terminal, cols, rows, pane_size);
+                let left_size =
+                    PhysicalSize::new(split_left_width(size.width, tab.split_ratio), size.height);
+                let right_size =
+                    PhysicalSize::new(split_right_width(size.width, tab.split_ratio), size.height);
+                let (left_cols, left_rows) = grid_size(left_size, self.metric);
+                let (right_cols, right_rows) = grid_size(right_size, self.metric);
+                resize_terminal(&mut tab.terminal, left_cols, left_rows, left_size);
+                resize_terminal(&mut right.terminal, right_cols, right_rows, right_size);
             } else {
                 let (cols, rows) = grid_size(size, self.metric);
                 resize_terminal(&mut tab.terminal, cols, rows, size);
@@ -1049,6 +3257,41 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
+        let (resource_lines, resource_total) = if self.resource_panel_open {
+            self.refresh_resource_samples();
+            self.resource_lines()
+        } else {
+            (Vec::new(), 0)
+        };
+        let recent_blocks = if self.command_blocks_open {
+            let state = self
+                .active_terminal()
+                .command_blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state
+                .blocks
+                .iter()
+                .rev()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let history_matches = if self.history_search_query.is_some() {
+            self.history_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let palette_shell = if self.palette_open {
+            Some(self.action_shell())
+        } else {
+            None
+        };
+        let tab_names = self.tab_display_names();
+        let tab_label_chars =
+            ((TAB_WIDTH.saturating_sub(24)) / self.metric.width.max(1)).max(1) as usize;
         let pixel_count = (size.width as usize)
             .checked_mul(size.height as usize)
             .context("window framebuffer dimensions overflow")?;
@@ -1059,7 +3302,8 @@ impl App {
             bail!("window framebuffer exceeds the 256 MiB safety limit");
         }
         let visible_start = self.first_visible_tab(size.width);
-        let visible_count = (size.width.saturating_sub(36) / TAB_WIDTH).max(1) as usize;
+        let visible_count =
+            (size.width.saturating_sub(TAB_CONTROLS_WIDTH) / TAB_WIDTH).max(1) as usize;
         self.framebuffer.resize(pixel_count, 0);
         let buffer = &mut self.framebuffer;
         let (background, foreground, accent) = self.settings.colors();
@@ -1074,8 +3318,7 @@ impl App {
             TAB_BAR_HEIGHT,
             0x0018_1A24,
         );
-        for (index, tab) in self
-            .tabs
+        for (index, name) in tab_names
             .iter()
             .enumerate()
             .skip(visible_start)
@@ -1097,6 +3340,7 @@ impl App {
                 TAB_BAR_HEIGHT,
                 tab_bg,
             );
+            let label: String = name.chars().take(tab_label_chars).collect();
             draw_text(
                 &self.font,
                 &mut self.scale_context,
@@ -1106,7 +3350,7 @@ impl App {
                 size.height,
                 x + 12,
                 7,
-                &tab.title.chars().take(16).collect::<String>(),
+                &label,
                 self.metric,
                 f32::from(self.settings.font_size),
                 if index == self.active_tab {
@@ -1128,6 +3372,30 @@ impl App {
                 );
             }
         }
+        fill_rect(
+            buffer,
+            size.width,
+            size.height,
+            size.width.saturating_sub(80),
+            5,
+            42,
+            TAB_BAR_HEIGHT.saturating_sub(10),
+            0x0024_2734,
+        );
+        draw_text(
+            &self.font,
+            &mut self.scale_context,
+            &mut self.glyph_cache,
+            buffer,
+            size.width,
+            size.height,
+            size.width.saturating_sub(72),
+            7,
+            self.renderer.status_label(),
+            self.metric,
+            f32::from(self.settings.font_size),
+            0x008F_93A2,
+        );
         draw_text(
             &self.font,
             &mut self.scale_context,
@@ -1144,7 +3412,7 @@ impl App {
         );
         let tab = &self.tabs[self.active_tab];
         let (left_origin, pane_width) = if tab.right.is_some() {
-            (0, size.width.saturating_sub(SPLIT_GUTTER) / 2)
+            (0, split_left_width(size.width, tab.split_ratio))
         } else {
             (0, size.width)
         };
@@ -1153,6 +3421,7 @@ impl App {
             size,
             &self.font,
             &mut self.scale_context,
+            &mut self.shape_context,
             &mut self.glyph_cache,
             &tab.terminal,
             tab.terminal.graphics.placements(),
@@ -1162,13 +3431,20 @@ impl App {
             foreground,
             background,
             accent,
+            effective_high_contrast(self.settings.high_contrast, self.system_high_contrast),
             if self.active_right_pane {
                 None
             } else {
                 self.selection_start.zip(self.selection_end)
             },
+            if self.active_right_pane {
+                None
+            } else {
+                self.search_match_row
+            },
             f32::from(self.settings.font_size),
         );
+        draw_scrollbar(buffer, size, &tab.terminal, left_origin, pane_width, accent);
         if let Some(right) = &tab.right {
             let right_origin = pane_width + SPLIT_GUTTER;
             fill_rect(
@@ -1186,27 +3462,43 @@ impl App {
                 size,
                 &self.font,
                 &mut self.scale_context,
+                &mut self.shape_context,
                 &mut self.glyph_cache,
                 &right.terminal,
                 right.terminal.graphics.placements(),
                 right_origin,
-                pane_width,
+                split_right_width(size.width, tab.split_ratio),
                 self.metric,
                 foreground,
                 background,
                 accent,
+                effective_high_contrast(self.settings.high_contrast, self.system_high_contrast),
                 if self.active_right_pane {
                     self.selection_start.zip(self.selection_end)
                 } else {
                     None
                 },
+                if self.active_right_pane {
+                    self.search_match_row
+                } else {
+                    None
+                },
                 f32::from(self.settings.font_size),
+            );
+            draw_scrollbar(
+                buffer,
+                size,
+                &right.terminal,
+                right_origin,
+                split_right_width(size.width, tab.split_ratio),
+                accent,
             );
         }
         if self.settings_open {
             let panel_x = size.width / 8;
             let panel_y = size.height / 6;
             let panel_w = size.width.saturating_sub(panel_x * 2);
+            let panel_h = if cfg!(windows) { 374 } else { 314 };
             fill_rect(
                 buffer,
                 size.width,
@@ -1214,7 +3506,7 @@ impl App {
                 panel_x,
                 panel_y,
                 panel_w,
-                314,
+                panel_h,
                 0x0024_2734,
             );
             draw_text(
@@ -1247,14 +3539,48 @@ impl App {
                 })
                 .map(|(_, _, _, name)| *name)
                 .unwrap_or("Custom");
-            let settings_lines = [
+            let mut settings_lines = vec![
                 format!("Font size: {} pt", self.settings.font_size),
                 format!("Scrollback: {} lines", self.settings.scrollback),
                 format!("Theme: {theme}"),
                 format!("Background: {}", self.settings.background),
                 format!("Foreground: {}", self.settings.foreground),
                 format!("Accent: {}", self.settings.accent),
+                format!(
+                    "High contrast mode: {}",
+                    if self.system_high_contrast {
+                        "On (Windows setting)"
+                    } else if self.settings.high_contrast {
+                        "On (manual)"
+                    } else {
+                        "Off"
+                    }
+                ),
+                format!(
+                    "Save local command history: {}",
+                    if self.settings.local_history_enabled {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                ),
             ];
+            if cfg!(windows) {
+                settings_lines.push(format!(
+                    "Efficiency mode for inactive shells: {}",
+                    if self.settings.efficiency_mode {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                ));
+                settings_lines.push(format!(
+                    "Trim inactive shells' working sets (may page): {}",
+                    self.working_set_status
+                        .as_deref()
+                        .unwrap_or("select and press Enter")
+                ));
+            }
             for (index, line) in settings_lines.iter().enumerate() {
                 let y = panel_y + 54 + index as u32 * 30;
                 if index == self.settings_selection {
@@ -1296,8 +3622,8 @@ impl App {
                 size.width,
                 size.height,
                 panel_x + 20,
-                panel_y + 284,
-                "Up/Down select  Left/Right change  Enter increase  Esc close",
+                panel_y + panel_h - 30,
+                "Up/Down select  Left/Right change  Enter action  Esc close",
                 self.metric,
                 f32::from(self.settings.font_size),
                 ac,
@@ -1306,7 +3632,10 @@ impl App {
             let panel_x = size.width / 10;
             let panel_y = size.height / 8;
             let panel_w = size.width.saturating_sub(panel_x * 2);
-            let panel_h = 86 + actions::QUICK_ACTIONS.len() as u32 * 44;
+            let runner = palette_shell
+                .as_ref()
+                .expect("palette shell is detected while the palette is open");
+            let panel_h = 110 + actions::QUICK_ACTIONS.len() as u32 * 44;
             fill_rect(
                 buffer,
                 size.width,
@@ -1331,8 +3660,25 @@ impl App {
                 f32::from(self.settings.font_size),
                 accent,
             );
+            let max_chars = (panel_w.saturating_sub(36) / self.metric.width.max(1)) as usize;
+            let runner_line = format!("{} · {}", shell::platform_label(), runner.display_name());
+            let runner_line: String = runner_line.chars().take(max_chars).collect();
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 33,
+                &runner_line,
+                self.metric,
+                f32::from(self.settings.font_size),
+                0x00A6_A9B6,
+            );
             for (index, action) in actions::QUICK_ACTIONS.iter().enumerate() {
-                let y = panel_y + 48 + index as u32 * 44;
+                let y = panel_y + 68 + index as u32 * 44;
                 if index == self.palette_selection {
                     fill_rect(
                         buffer,
@@ -1368,14 +3714,548 @@ impl App {
                     size.height,
                     panel_x + 18,
                     y + 17,
-                    action.detail,
+                    action.command_for(runner.kind),
                     self.metric,
                     f32::from(self.settings.font_size),
                     0x00A6_A9B6,
                 );
             }
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + panel_h - 24,
+                "Up/Down select  Enter run in a new tab  Esc close",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        } else if self.resource_panel_open {
+            let panel_x = size.width / 8;
+            let panel_y = size.height / 10;
+            let panel_w = size.width.saturating_sub(panel_x * 2);
+            let panel_h = size.height.saturating_sub(panel_y * 2);
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 14,
+                "Resource budget — direct shell process working sets",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            let startup_elapsed = self
+                .first_frame_elapsed
+                .unwrap_or_else(|| self.started_at.elapsed());
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 38,
+                &format!(
+                    "Startup to first frame: {:.0} ms",
+                    startup_elapsed.as_secs_f64() * 1000.0
+                ),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 60,
+                &format!(
+                    "Sum of sampled working sets (shared pages may count twice): {:.1} MiB",
+                    resource_total as f64 / 1_048_576.0
+                ),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                panel_y + 82,
+                self.resource_action_status.as_deref().unwrap_or(
+                    "Select a background tab or pane and press P to pause/resume output",
+                ),
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            let footer_y = panel_y + panel_h.saturating_sub(28);
+            let visible_rows = (panel_h.saturating_sub(140) / 22).max(1) as usize;
+            let first_row = self
+                .resource_selection
+                .saturating_sub(visible_rows.saturating_sub(1));
+            for (row, (index, line)) in resource_lines
+                .iter()
+                .enumerate()
+                .skip(first_row)
+                .take(visible_rows)
+                .enumerate()
+            {
+                let y = panel_y + 110 + row as u32 * 22;
+                if index == self.resource_selection {
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        panel_x + 8,
+                        y - 3,
+                        panel_w.saturating_sub(16),
+                        20,
+                        0x0032_3544,
+                    );
+                }
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 18,
+                    y,
+                    line,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    foreground,
+                );
+            }
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 18,
+                footer_y,
+                "Up/Down or PageUp/PageDown navigate  P pause/resume  Esc close  1s refresh",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        }
+        if let Some(input) = &self.rename_input {
+            let panel_width = size.width.saturating_sub(32).min(420);
+            let panel_x = size.width.saturating_sub(panel_width) / 2;
+            let panel_y = size.height / 2;
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y.saturating_sub(48),
+                panel_width,
+                96,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(32),
+                &format!("Rename tab: {input}"),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y + 8,
+                "Enter save  Esc cancel",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        }
+        if let Some(text) = &self.pending_paste {
+            let panel_width = size.width.saturating_sub(32).min(520);
+            let panel_x = size.width.saturating_sub(panel_width) / 2;
+            let panel_y = size.height / 2;
+            let preview = sanitize_window_title(text.lines().next().unwrap_or_default());
+            let preview: String = preview.chars().take(48).collect();
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y.saturating_sub(48),
+                panel_width,
+                96,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(32),
+                &format!("Paste {} lines into the shell?", paste_line_count(text)),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(8),
+                &format!("Preview: {preview}"),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y + 16,
+                "Enter paste  Esc cancel",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        }
+        if let Some(query) = &self.search_query {
+            let panel_width = size.width.saturating_sub(32).min(520);
+            let panel_x = size.width.saturating_sub(panel_width) / 2;
+            let panel_y = size.height / 2;
+            let status = if query.is_empty() {
+                "Type a search and press Enter"
+            } else if !self.search_performed {
+                "Enter search  Esc close"
+            } else if self.search_matches.is_empty() {
+                "No matches"
+            } else {
+                "Enter next match  Esc close"
+            };
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y.saturating_sub(40),
+                panel_width,
+                80,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(24),
+                &format!("Find: {query}"),
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            let status = if !self.search_matches.is_empty() {
+                let count = if self.search_matches.len() == MAX_SEARCH_MATCHES {
+                    format!("{MAX_SEARCH_MATCHES}+ matches")
+                } else {
+                    format!("{} matches", self.search_matches.len())
+                };
+                format!("{count} · {status}")
+            } else {
+                status.to_owned()
+            };
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y + 8,
+                &status,
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        }
+        if self.command_blocks_open {
+            let panel_width = size.width.saturating_sub(32).min(760);
+            let panel_x = size.width.saturating_sub(panel_width) / 2;
+            let panel_y = size.height / 2;
+            let panel_height = 96 + recent_blocks.len() as u32 * 24;
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_y.saturating_sub(panel_height / 2),
+                panel_width,
+                panel_height,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(panel_height / 2).saturating_add(12),
+                "Recent command blocks",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(panel_height / 2).saturating_add(34),
+                if recent_blocks.is_empty() {
+                    "No blocks yet; shell integration must emit OSC 133"
+                } else {
+                    "Exit status · duration · command"
+                },
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            let max_chars = (panel_width.saturating_sub(32) / self.metric.width.max(1)) as usize;
+            for (index, block) in recent_blocks.iter().enumerate() {
+                let status = block
+                    .exit_code
+                    .map_or_else(|| "?".to_owned(), |code| code.to_string());
+                let line = format!(
+                    "{status:>3}  {:>6} ms  {}",
+                    block.duration_ms, block.command
+                );
+                let line: String = line.chars().take(max_chars).collect();
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 16,
+                    panel_y.saturating_sub(panel_height / 2) + 60 + index as u32 * 24,
+                    &line,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    match block.exit_code {
+                        Some(0) => 0x004A_C97A,
+                        Some(_) => 0x00F3_8B8B,
+                        None => 0x008F_93A2,
+                    },
+                );
+            }
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_y.saturating_sub(panel_height / 2) + panel_height - 24,
+                "OSC 133 shell markers required · Esc closes",
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+        }
+        if let Some(query) = &self.history_search_query {
+            let panel_width = size.width.saturating_sub(32).min(860);
+            let panel_x = size.width.saturating_sub(panel_width) / 2;
+            let panel_y = size.height / 2;
+            let panel_height = 338;
+            let panel_top = panel_y.saturating_sub(panel_height / 2);
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                panel_x,
+                panel_top,
+                panel_width,
+                panel_height,
+                0x0024_2734,
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_top + 12,
+                &format!("Session search: {query}"),
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
+            let status = if self.settings.local_history_enabled {
+                "Local history capture is on"
+            } else {
+                "Capture is off; enable it in preferences to save future commands"
+            };
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_top + 34,
+                status,
+                self.metric,
+                f32::from(self.settings.font_size),
+                foreground,
+            );
+            let first = self.history_selection.saturating_sub(5);
+            let max_chars = (panel_width.saturating_sub(32) / self.metric.width.max(1)) as usize;
+            for (index, entry) in history_matches.iter().enumerate().skip(first).take(6) {
+                let row_y = panel_top + 62 + (index - first) as u32 * 40;
+                if index == self.history_selection {
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        panel_x + 8,
+                        row_y - 4,
+                        panel_width.saturating_sub(16),
+                        36,
+                        0x0032_3544,
+                    );
+                }
+                let status = entry
+                    .exit_code
+                    .map_or_else(|| "?".to_owned(), |code| code.to_string());
+                let line = format!(
+                    "{}  exit {status}  {} ms  {}",
+                    history_age(entry.timestamp),
+                    entry.duration_ms,
+                    entry.command
+                );
+                let line: String = line.chars().take(max_chars).collect();
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    panel_x + 16,
+                    row_y,
+                    &line,
+                    self.metric,
+                    f32::from(self.settings.font_size),
+                    foreground,
+                );
+                if let Some(output) = entry.output.lines().next().filter(|line| !line.is_empty()) {
+                    let output: String = output.chars().take(max_chars).collect();
+                    draw_text(
+                        &self.font,
+                        &mut self.scale_context,
+                        &mut self.glyph_cache,
+                        buffer,
+                        size.width,
+                        size.height,
+                        panel_x + 28,
+                        row_y + 17,
+                        &output,
+                        self.metric,
+                        f32::from(self.settings.font_size),
+                        0x00A6_A9B6,
+                    );
+                }
+            }
+            let footer = format!(
+                "{} saved matches · Ctrl+Shift+Delete clears history · Esc closes",
+                history_matches.len()
+            );
+            draw_text(
+                &self.font,
+                &mut self.scale_context,
+                &mut self.glyph_cache,
+                buffer,
+                size.width,
+                size.height,
+                panel_x + 16,
+                panel_top + panel_height - 24,
+                &footer,
+                self.metric,
+                f32::from(self.settings.font_size),
+                accent,
+            );
         }
         self.renderer.present(buffer, size.width, size.height)?;
+        if self.first_frame_elapsed.is_none() {
+            self.first_frame_elapsed = Some(self.started_at.elapsed());
+        }
         Ok(())
     }
 }
@@ -1384,9 +4264,10 @@ impl App {
 fn draw_terminal_pane(
     buffer: &mut [u32],
     size: PhysicalSize<u32>,
-    font: &FontFace,
+    font: &[FontFace],
     scale_context: &mut ScaleContext,
-    glyph_cache: &mut HashMap<(char, bool), CachedGlyph>,
+    shape_context: &mut ShapeContext,
+    glyph_cache: &mut HashMap<GlyphKey, CachedGlyph>,
     terminal: &Terminal,
     images: &[graphics::ImagePlacement],
     pane_origin_x: u32,
@@ -1395,27 +4276,53 @@ fn draw_terminal_pane(
     foreground: u32,
     background: u32,
     accent: u32,
+    high_contrast: bool,
     selection: Option<((u16, u16), (u16, u16))>,
+    search_match: Option<usize>,
     font_size: f32,
 ) {
     let screen = terminal.parser.screen();
+    let link_state = terminal.links.lock().unwrap_or_else(|e| e.into_inner());
+    let command_state = terminal
+        .command_blocks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let search_visible_start = screen
+        .scrollback_len()
+        .saturating_sub(terminal.scroll as usize);
+    let link_visible_start = link_state
+        .line_offset
+        .saturating_sub(terminal.scroll as u64);
+    let link_ranges = visible_hyperlink_ranges(
+        &link_state.spans,
+        link_visible_start,
+        terminal.rows,
+        terminal.cols,
+    );
+    let highlighted_row = search_match
+        .and_then(|line| line.checked_sub(search_visible_start))
+        .filter(|row| *row < usize::from(terminal.rows))
+        .map(|row| row as u16);
     for row in 0..terminal.rows {
-        for col in 0..terminal.cols {
-            let Some(cell) = screen.cell(row, col) else {
-                continue;
+        let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(row) * metric.height;
+        let style_for = |cell: &vt100::Cell, col: u16| -> (u32, u32, bool, bool) {
+            let (mut fg, mut bg) = if high_contrast {
+                (0x00FF_FFFF, 0x0000_0000)
+            } else {
+                cell_colors_with_defaults(cell.fgcolor(), cell.bgcolor(), foreground, background)
             };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let x = pane_origin_x + PAD_X + u32::from(col) * metric.width;
-            if x >= pane_origin_x.saturating_add(pane_width) {
-                continue;
-            }
-            let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(row) * metric.height;
-            let (mut fg, mut bg) =
-                cell_colors_with_defaults(cell.fgcolor(), cell.bgcolor(), foreground, background);
             if cell.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            let is_link = link_ranges[usize::from(row)]
+                .iter()
+                .any(|(start, end)| col >= *start && col < *end);
+            if is_link {
+                fg = if high_contrast {
+                    0x00FF_FF00
+                } else {
+                    0x0089_B4FA
+                };
             }
             if let Some((start, end)) = selection {
                 let (a, b) = if start <= end {
@@ -1424,9 +4331,42 @@ fn draw_terminal_pane(
                     (end, start)
                 };
                 if (row, col) >= a && (row, col) <= b {
-                    std::mem::swap(&mut fg, &mut bg);
+                    if high_contrast {
+                        fg = 0x0000_0000;
+                        bg = 0x0000_FFFF;
+                    } else {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
                 }
             }
+            if highlighted_row == Some(row) {
+                bg = if high_contrast {
+                    0x0000_0080
+                } else {
+                    0x0045_4A5C
+                };
+                if high_contrast {
+                    fg = 0x00FF_FFFF;
+                }
+            }
+            (fg, bg, is_link, cell.underline())
+        };
+        let mut col = 0u16;
+        while col < terminal.cols {
+            let Some(cell) = screen.cell(row, col) else {
+                col += 1;
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                col += 1;
+                continue;
+            }
+            let x = pane_origin_x + PAD_X + u32::from(col) * metric.width;
+            if x >= pane_origin_x.saturating_add(pane_width) {
+                col += 1;
+                continue;
+            }
+            let (fg, bg, is_link, underline) = style_for(cell, col);
             fill_rect(
                 buffer,
                 size.width,
@@ -1437,33 +4377,138 @@ fn draw_terminal_pane(
                 metric.height,
                 bg,
             );
-            for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
-                draw_char(
-                    font,
-                    scale_context,
-                    glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    ch,
-                    x,
-                    y,
-                    metric,
-                    fg,
-                    cell.bold(),
-                    font_size,
-                );
+            let bold = cell.bold();
+            let mut shaped = false;
+            if let Some(first) = single_printable_char(cell)
+                && font[0].as_ref().charmap().map(first) != 0
+            {
+                let mut run = String::new();
+                run.push(first);
+                let mut next = col + 1;
+                let mut run_cols = 1u16;
+                while next < terminal.cols && run_cols < 32 {
+                    let Some(next_cell) = screen.cell(row, next) else {
+                        break;
+                    };
+                    if next_cell.is_wide_continuation() || next_cell.bold() != bold {
+                        break;
+                    }
+                    let (next_fg, next_bg, _, _) = style_for(next_cell, next);
+                    if next_fg != fg || next_bg != bg {
+                        break;
+                    }
+                    let Some(ch) = single_printable_char(next_cell) else {
+                        break;
+                    };
+                    if font[0].as_ref().charmap().map(ch) == 0 {
+                        break;
+                    }
+                    run.push(ch);
+                    next += 1;
+                    run_cols += 1;
+                }
+                if run_cols >= 2
+                    && let Some(glyphs) = shape_text(&font[0], shape_context, &run, font_size)
+                {
+                    let run_width = u32::from(run_cols) * metric.width;
+                    draw_shaped_run(
+                        font,
+                        scale_context,
+                        glyph_cache,
+                        buffer,
+                        size.width,
+                        size.height,
+                        x,
+                        y,
+                        &glyphs,
+                        run_width,
+                        metric,
+                        fg,
+                        bold,
+                        font_size,
+                    );
+                    for run_col in col..next {
+                        if let Some(run_cell) = screen.cell(row, run_col) {
+                            let (run_fg, _, run_link, run_underline) = style_for(run_cell, run_col);
+                            if run_underline || run_link {
+                                fill_rect(
+                                    buffer,
+                                    size.width,
+                                    size.height,
+                                    pane_origin_x + PAD_X + u32::from(run_col) * metric.width,
+                                    y + metric.baseline + 1,
+                                    metric.width,
+                                    1,
+                                    run_fg,
+                                );
+                            }
+                        }
+                    }
+                    col = next;
+                    shaped = true;
+                }
             }
-            if cell.underline() {
+            if !shaped {
+                for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                    draw_char(
+                        font,
+                        scale_context,
+                        glyph_cache,
+                        buffer,
+                        size.width,
+                        size.height,
+                        ch,
+                        x,
+                        y,
+                        metric,
+                        fg,
+                        bold,
+                        font_size,
+                    );
+                }
+                if underline || is_link {
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        x,
+                        y + metric.baseline + 1,
+                        metric.width,
+                        1,
+                        fg,
+                    );
+                }
+                col += 1;
+            }
+        }
+    }
+    if !screen.alternate_screen() {
+        let visible_start = command_state
+            .line_offset
+            .saturating_sub(terminal.scroll as u64);
+        let visible_end = visible_start.saturating_add(u64::from(terminal.rows - 1));
+        for block in &command_state.blocks {
+            let first = block.start_row.max(visible_start);
+            let last = block.end_row.min(visible_end);
+            if first > last {
+                continue;
+            }
+            let color = match block.exit_code {
+                Some(0) => 0x004A_C97A,
+                Some(_) => 0x00F3_8B8B,
+                None => 0x008F_93A2,
+            };
+            for absolute_row in first..=last {
+                let row = (absolute_row - visible_start) as u32;
                 fill_rect(
                     buffer,
                     size.width,
                     size.height,
-                    x,
-                    y + metric.baseline + 1,
-                    metric.width,
-                    1,
-                    fg,
+                    pane_origin_x + PAD_X.saturating_sub(6),
+                    PAD_Y + TAB_BAR_HEIGHT + row * metric.height,
+                    3,
+                    metric.height,
+                    color,
                 );
             }
         }
@@ -1485,16 +4530,162 @@ fn draw_terminal_pane(
     if !screen.hide_cursor() && terminal.scroll == 0 {
         let x = pane_origin_x + PAD_X + u32::from(cursor_col) * metric.width;
         let y = PAD_Y + TAB_BAR_HEIGHT + u32::from(cursor_row) * metric.height;
-        fill_rect(
-            buffer,
-            size.width,
-            size.height,
-            x,
-            y + metric.height - 2,
-            metric.width,
-            2,
-            accent,
-        );
+        match screen.cursor_style() {
+            vt100::CursorStyle::BlinkBlock | vt100::CursorStyle::SteadyBlock => {
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    y,
+                    metric.width,
+                    metric.height,
+                    accent,
+                );
+                if let Some(cell) = screen.cell(cursor_row, cursor_col) {
+                    for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                        draw_char(
+                            font,
+                            scale_context,
+                            glyph_cache,
+                            buffer,
+                            size.width,
+                            size.height,
+                            ch,
+                            x,
+                            y,
+                            metric,
+                            background,
+                            cell.bold(),
+                            font_size,
+                        );
+                    }
+                }
+            }
+            vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar => {
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    y,
+                    2,
+                    metric.height,
+                    accent,
+                );
+            }
+            vt100::CursorStyle::Default
+            | vt100::CursorStyle::BlinkUnderline
+            | vt100::CursorStyle::SteadyUnderline => {
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    y + metric.height - 2,
+                    metric.width,
+                    2,
+                    accent,
+                );
+            }
+        }
+    }
+}
+
+fn single_printable_char(cell: &vt100::Cell) -> Option<char> {
+    let mut chars = cell.contents().chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if ch.is_ascii_graphic() => Some(ch),
+        _ => None,
+    }
+}
+
+fn shape_text(
+    font: &FontFace,
+    shape_context: &mut ShapeContext,
+    text: &str,
+    font_size: f32,
+) -> Option<Vec<ShapedGlyph>> {
+    let char_count = text.chars().count();
+    if char_count < 2 {
+        return None;
+    }
+    let mut glyphs = Vec::new();
+    {
+        let font_ref = font.as_ref();
+        let mut shaper = shape_context.builder(font_ref).size(font_size).build();
+        shaper.add_str(text);
+        shaper.shape_with(|cluster| {
+            glyphs.extend_from_slice(cluster.glyphs);
+        });
+    }
+    (glyphs.len() < char_count).then_some(glyphs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shaped_run(
+    fonts: &[FontFace],
+    scale_context: &mut ScaleContext,
+    cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    x_start: u32,
+    y: u32,
+    glyphs: &[ShapedGlyph],
+    run_width: u32,
+    cell: CellMetric,
+    color: u32,
+    bold: bool,
+    font_size: f32,
+) {
+    let total_advance: f32 = glyphs.iter().map(|glyph| glyph.advance).sum();
+    if total_advance <= 0.0 || run_width == 0 {
+        return;
+    }
+    let scale = run_width as f32 / total_advance;
+    let clip_left = x_start as i32;
+    let clip_right = x_start.saturating_add(run_width) as i32;
+    let mut pen = x_start as f32;
+    for shaped in glyphs {
+        if shaped.id != 0 {
+            let key = GlyphKey::Shaped {
+                font_index: 0,
+                glyph_id: shaped.id,
+                bold,
+            };
+            if cache.len() >= 4096 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            let glyph = cache.entry(key).or_insert_with(|| {
+                rasterize_glyph_id(&fonts[0], scale_context, shaped.id, bold, font_size)
+            });
+            let glyph_x = (pen + shaped.x * scale).round() as i32 + glyph.left;
+            let glyph_y =
+                y as i32 + cell.baseline as i32 - glyph.top - (shaped.y * scale).round() as i32;
+            for gy in 0..glyph.height {
+                for gx in 0..glyph.width {
+                    let alpha = u32::from(glyph.alpha[gy * glyph.width + gx]);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let px = glyph_x + gx as i32;
+                    let py = glyph_y + gy as i32;
+                    if px < clip_left
+                        || px >= clip_right
+                        || px < 0
+                        || py < 0
+                        || px >= width as i32
+                        || py >= height as i32
+                    {
+                        continue;
+                    }
+                    let index = (py as u32 * width + px as u32) as usize;
+                    blend_pixel(buffer, index, color, alpha);
+                }
+            }
+        }
+        pen += shaped.advance * scale;
     }
 }
 
@@ -1558,6 +4749,110 @@ fn draw_kitty_image(
     }
 }
 
+fn scrollbar_thumb_position(
+    scroll: usize,
+    scrollback_len: usize,
+    view_rows: u16,
+    track_height: u32,
+) -> Option<(u32, u32)> {
+    if scrollback_len == 0 || track_height == 0 || view_rows == 0 {
+        return None;
+    }
+    let scrollback = scrollback_len as u64;
+    let view_rows = u64::from(view_rows);
+    let total_lines = scrollback.saturating_add(view_rows);
+    let thumb_height = (u64::from(track_height) * view_rows / total_lines)
+        .max(16)
+        .min(u64::from(track_height)) as u32;
+    let travel = track_height - thumb_height;
+    let newest_offset = scrollback.saturating_sub(scroll.min(scrollback_len) as u64);
+    let top = (u64::from(travel) * newest_offset / scrollback) as u32;
+    Some((top, thumb_height))
+}
+
+fn find_terminal_matches(terminal: &mut Terminal, query: &str) -> Vec<usize> {
+    find_screen_matches(terminal.parser.screen_mut(), query)
+}
+
+fn find_screen_matches(screen: &mut vt100::Screen, query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let current_scroll = screen.scrollback();
+    let scrollback_len = screen.scrollback_len();
+    let (row_count, col_count) = screen.size();
+    let view_rows = usize::from(row_count.get());
+    let total_rows = scrollback_len.saturating_add(view_rows);
+    let mut matches = Vec::new();
+    let mut next_line = 0;
+    let mut offset = scrollback_len;
+
+    loop {
+        screen.set_scrollback(offset);
+        let visible_start = scrollback_len.saturating_sub(offset);
+        for (row_index, row) in screen.rows(0, col_count.get()).enumerate() {
+            let line_index = visible_start.saturating_add(row_index);
+            if line_index < next_line || line_index >= total_rows {
+                continue;
+            }
+            next_line = line_index.saturating_add(1);
+            if row.to_lowercase().contains(&query) {
+                matches.push(line_index);
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
+            }
+        }
+        if matches.len() >= MAX_SEARCH_MATCHES || offset == 0 {
+            break;
+        }
+        offset = offset.saturating_sub(view_rows);
+    }
+
+    screen.set_scrollback(current_scroll);
+    matches
+}
+
+fn draw_scrollbar(
+    buffer: &mut [u32],
+    size: PhysicalSize<u32>,
+    terminal: &Terminal,
+    pane_origin_x: u32,
+    pane_width: u32,
+    accent: u32,
+) {
+    let track_top = TAB_BAR_HEIGHT + PAD_Y;
+    let track_bottom = size.height.saturating_sub(PAD_Y);
+    let track_height = track_bottom.saturating_sub(track_top);
+    let Some((thumb_top, thumb_height)) = scrollbar_thumb_position(
+        terminal.scroll as usize,
+        terminal.parser.screen().scrollback_len(),
+        terminal.rows,
+        track_height,
+    ) else {
+        return;
+    };
+    let x = pane_origin_x + pane_width.saturating_sub(4);
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        x,
+        track_top,
+        4,
+        track_height,
+        0x0035_3A4D,
+    );
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        x,
+        track_top + thumb_top,
+        4,
+        thumb_height,
+        accent,
+    );
+}
+
 fn resolve_program(program: String) -> String {
     if program == "cargo"
         && let Some(home) = std::env::var_os("HOME")
@@ -1580,10 +4875,25 @@ fn grid_size(size: PhysicalSize<u32>, metric: CellMetric) -> (u16, u16) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn split_left_width(window_width: u32, ratio: f32) -> u32 {
+    let available = window_width.saturating_sub(SPLIT_GUTTER);
+    if available < 2 {
+        return available / 2;
+    }
+    ((available as f32 * ratio).round() as u32).clamp(1, available - 1)
+}
+
+fn split_right_width(window_width: u32, ratio: f32) -> u32 {
+    window_width
+        .saturating_sub(SPLIT_GUTTER)
+        .saturating_sub(split_left_width(window_width, ratio))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
-    font: &FontFace,
+    font: &[FontFace],
     scale_context: &mut ScaleContext,
-    cache: &mut HashMap<(char, bool), CachedGlyph>,
+    cache: &mut HashMap<GlyphKey, CachedGlyph>,
     buffer: &mut [u32],
     width: u32,
     height: u32,
@@ -1615,26 +4925,77 @@ fn draw_text(
     }
 }
 
-fn load_font() -> Result<FontFace> {
+fn load_font() -> Result<Vec<FontFace>> {
+    let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("RUSMUX_FONT").map(PathBuf::from) {
-        return load_font_file(&path)
-            .with_context(|| format!("loading RUSMUX_FONT at {}", path.display()));
+        candidates.push((
+            path.clone(),
+            Some(
+                load_font_file(&path)
+                    .with_context(|| format!("loading RUSMUX_FONT at {}", path.display()))?,
+            ),
+        ));
     }
-
-    let candidates = [
+    #[cfg(windows)]
+    let fallback_paths = {
+        let windows_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = windows_dir.join("Fonts");
+        vec![
+            fonts.join("CascadiaCode.ttf"),
+            fonts.join("CascadiaMono.ttf"),
+            fonts.join("consola.ttf"),
+            fonts.join("lucon.ttf"),
+            fonts.join("segoeui.ttf"),
+            fonts.join("seguisym.ttf"),
+        ]
+    };
+    #[cfg(not(windows))]
+    let fallback_paths = vec![
         PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"),
         PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
         PathBuf::from("/Library/Fonts/Menlo.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
     ];
-    for path in candidates {
-        if path.exists()
-            && let Ok(font) = load_font_file(&path)
-        {
-            return Ok(font);
-        }
+    for path in fallback_paths {
+        candidates.push((path, None));
     }
-    bail!("no usable monospace font found; set RUSMUX_FONT to a .ttf/.otf font file")
+
+    let mut fonts = Vec::new();
+    let mut total_bytes = 0usize;
+    for (path, preloaded) in candidates {
+        if fonts.len() >= MAX_FONT_CHAIN_FACES {
+            break;
+        }
+        let font = match preloaded {
+            Some(font) => font,
+            None if path.exists() => match load_font_file(&path) {
+                Ok(font) => font,
+                Err(err) => {
+                    eprintln!(
+                        "rusmux: fallback font ignored at {}: {err:#}",
+                        path.display()
+                    );
+                    continue;
+                }
+            },
+            None => continue,
+        };
+        let font_bytes = font.bytes.len();
+        if total_bytes.saturating_add(font_bytes) > MAX_FONT_CHAIN_BYTES {
+            break;
+        }
+        total_bytes += font_bytes;
+        fonts.push(font);
+    }
+    if fonts.is_empty() {
+        bail!("no usable font found; set RUSMUX_FONT to a .ttf/.otf font file");
+    }
+    Ok(fonts)
 }
 
 fn load_font_file(path: &std::path::Path) -> Result<FontFace> {
@@ -1673,9 +5034,9 @@ fn measure_cell(font: &FontFace, font_size: f32) -> CellMetric {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_char(
-    font: &FontFace,
+    fonts: &[FontFace],
     scale_context: &mut ScaleContext,
-    cache: &mut HashMap<(char, bool), CachedGlyph>,
+    cache: &mut HashMap<GlyphKey, CachedGlyph>,
     buffer: &mut [u32],
     width: u32,
     height: u32,
@@ -1687,13 +5048,13 @@ fn draw_char(
     bold: bool,
     font_size: f32,
 ) {
-    let key = (ch, bold);
+    let key = GlyphKey::Char(ch, bold);
     if cache.len() >= 4096 && !cache.contains_key(&key) {
         cache.clear();
     }
     let glyph = cache
         .entry(key)
-        .or_insert_with(|| rasterize_glyph(font, scale_context, ch, bold, font_size));
+        .or_insert_with(|| rasterize_glyph(fonts, scale_context, ch, bold, font_size));
     let centered = ((cell.width as i32 - glyph.width as i32) / 2).max(0);
     let ox = x as i32 + centered + glyph.left;
     let oy = y as i32 + cell.baseline as i32 - glyph.top;
@@ -1715,14 +5076,28 @@ fn draw_char(
 }
 
 fn rasterize_glyph(
-    font: &FontFace,
+    fonts: &[FontFace],
     context: &mut ScaleContext,
     ch: char,
     bold: bool,
     font_size: f32,
 ) -> CachedGlyph {
+    let font = fonts
+        .iter()
+        .find(|font| font.as_ref().charmap().map(ch) != 0)
+        .unwrap_or(&fonts[0]);
+    let glyph_id = font.as_ref().charmap().map(ch);
+    rasterize_glyph_id(font, context, glyph_id, bold, font_size)
+}
+
+fn rasterize_glyph_id(
+    font: &FontFace,
+    context: &mut ScaleContext,
+    glyph_id: u16,
+    bold: bool,
+    font_size: f32,
+) -> CachedGlyph {
     let font_ref = font.as_ref();
-    let glyph_id = font_ref.charmap().map(ch);
     let mut scaler = context.builder(font_ref).size(font_size).hint(true).build();
     let sources = [Source::Outline];
     let mut render = Render::new(&sources);
@@ -1839,7 +5214,35 @@ fn color_rgb(color: vt100::Color, default: u32) -> u32 {
 
 #[cfg(test)]
 mod security_tests {
-    use super::sanitize_window_title;
+    use super::{
+        HyperlinkSpan, MAX_TAB_NAME_CHARS, TerminalCallbacks, append_sanitized_text,
+        can_pause_terminal, concise_tab_title, cursor_key_bytes, effective_high_contrast,
+        encode_mouse_event, find_screen_matches, hyperlink_contains, is_multiline_paste,
+        normalize_tab_name, paste_line_count, sanitize_window_title, scrollbar_thumb_position,
+        should_throttle_child, should_trim_working_set, unique_tab_names, validate_hyperlink_uri,
+        visible_hyperlink_ranges,
+    };
+    use vt100::MouseProtocolEncoding;
+    use winit::keyboard::NamedKey;
+
+    #[test]
+    fn split_widths_follow_ratio_and_keep_both_panes_visible() {
+        let width = 1_000;
+        let left = super::split_left_width(width, 0.65);
+        let right = super::split_right_width(width, 0.65);
+
+        assert_eq!(left + right + super::SPLIT_GUTTER, width);
+        assert!(left > right);
+        assert!(super::split_left_width(width, 0.0) > 0);
+        assert!(super::split_right_width(width, 1.0) > 0);
+    }
+
+    #[test]
+    fn system_high_contrast_cannot_be_overridden_by_manual_preference() {
+        assert!(effective_high_contrast(false, true));
+        assert!(effective_high_contrast(true, false));
+        assert!(!effective_high_contrast(false, false));
+    }
 
     #[test]
     fn window_title_removes_controls_and_direction_overrides() {
@@ -1852,5 +5255,303 @@ mod security_tests {
     #[test]
     fn window_title_is_length_bounded() {
         assert_eq!(sanitize_window_title(&"x".repeat(256)).len(), 128);
+    }
+
+    #[test]
+    fn tab_names_are_trimmed_sanitized_and_length_bounded() {
+        assert_eq!(
+            normalize_tab_name("  dev\u{202e}box  "),
+            Some("devbox".into())
+        );
+        assert_eq!(normalize_tab_name(" \u{0007} "), None);
+        assert_eq!(
+            normalize_tab_name(&"x".repeat(80)).unwrap().len(),
+            MAX_TAB_NAME_CHARS
+        );
+    }
+
+    #[test]
+    fn tab_titles_are_short_and_shell_paths_are_mapped() {
+        assert_eq!(
+            concise_tab_title(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "PowerShell"
+        );
+        assert_eq!(
+            concise_tab_title("Administrator: Windows PowerShell"),
+            "PowerShell"
+        );
+        assert_eq!(concise_tab_title(r"C:\Windows\System32\cmd.exe"), "cmd");
+        assert_eq!(concise_tab_title("/usr/bin/zsh"), "zsh");
+        assert_eq!(
+            concise_tab_title("Editor — project with a very long title"),
+            "Editor — project"
+        );
+        assert_eq!(concise_tab_title("   "), "");
+    }
+
+    #[test]
+    fn cursor_keys_follow_application_cursor_mode() {
+        assert_eq!(
+            cursor_key_bytes(&NamedKey::ArrowUp, false),
+            Some(&b"\x1b[A"[..])
+        );
+        assert_eq!(
+            cursor_key_bytes(&NamedKey::ArrowUp, true),
+            Some(&b"\x1bOA"[..])
+        );
+        assert_eq!(
+            cursor_key_bytes(&NamedKey::Home, true),
+            Some(&b"\x1bOH"[..])
+        );
+        assert_eq!(
+            cursor_key_bytes(&NamedKey::End, false),
+            Some(&b"\x1b[F"[..])
+        );
+        assert_eq!(cursor_key_bytes(&NamedKey::Enter, false), None);
+    }
+
+    #[test]
+    fn mouse_events_encode_for_sgr_legacy_and_utf8() {
+        assert_eq!(
+            encode_mouse_event(MouseProtocolEncoding::Sgr, 0, 9, 4, false).unwrap(),
+            b"\x1b[<0;10;5M"
+        );
+        assert_eq!(
+            encode_mouse_event(MouseProtocolEncoding::Sgr, 0, 9, 4, true).unwrap(),
+            b"\x1b[<0;10;5m"
+        );
+        assert_eq!(
+            encode_mouse_event(MouseProtocolEncoding::Default, 0, 0, 0, false).unwrap(),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            encode_mouse_event(MouseProtocolEncoding::Default, 0, 0, 0, true).unwrap(),
+            vec![0x1b, b'[', b'M', 35, 33, 33]
+        );
+        assert!(encode_mouse_event(MouseProtocolEncoding::Default, 0, 300, 0, false).is_none());
+        assert_eq!(
+            encode_mouse_event(MouseProtocolEncoding::Utf8, 64, 0, 0, false).unwrap(),
+            b"\x1b[M`!!"
+        );
+    }
+
+    #[test]
+    fn duplicate_tab_titles_get_unique_short_suffixes() {
+        let names = unique_tab_names(&[
+            "PowerShell".into(),
+            "PowerShell".into(),
+            "PowerShell".into(),
+            "Editor".into(),
+            "powershell".into(),
+        ]);
+        assert_eq!(
+            names,
+            vec![
+                "PowerShell",
+                "PowerShell 2",
+                "PowerShell 3",
+                "Editor",
+                "powershell 4"
+            ]
+        );
+        let long = unique_tab_names(&["abcdefghijklmnop".into(), "abcdefghijklmnop".into()]);
+        assert_eq!(long[0], "abcdefghijklmnop");
+        assert_eq!(long[1], "abcdefghijklmn 2");
+    }
+
+    #[test]
+    fn modal_text_input_filters_controls_and_respects_character_limit() {
+        let mut input = String::new();
+        append_sanitized_text(&mut input, "a\u{202e}bc", 2);
+
+        assert_eq!(input, "ab");
+    }
+
+    #[test]
+    fn multiline_clipboard_paste_requires_confirmation() {
+        assert!(!is_multiline_paste("single command"));
+        assert!(is_multiline_paste("first\r\nsecond"));
+        assert_eq!(paste_line_count("first\nsecond"), 2);
+        assert_eq!(paste_line_count("first\r\n"), 2);
+    }
+
+    #[test]
+    fn scrollbar_tracks_scrollback_from_oldest_to_newest() {
+        let oldest = scrollbar_thumb_position(100, 100, 24, 120).unwrap();
+        let newest = scrollbar_thumb_position(0, 100, 24, 120).unwrap();
+        assert_eq!(oldest.0, 0);
+        assert_eq!(newest.0 + newest.1, 120);
+        assert_eq!(scrollbar_thumb_position(0, 0, 24, 120), None);
+    }
+
+    #[test]
+    fn scrollback_search_finds_case_insensitive_rows_and_restores_view() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU16::new(20).unwrap(),
+            8,
+        );
+        parser.process(b"Alpha\r\nbeta\r\nALPHA\r\ngamma");
+        let matches = find_screen_matches(parser.screen_mut(), "alpha");
+
+        assert_eq!(matches, vec![0, 2]);
+        assert!(parser.screen().scrollback_len() > 0);
+        assert_eq!(parser.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn osc8_links_are_bounded_and_restricted_to_http_schemes() {
+        assert_eq!(
+            validate_hyperlink_uri(b"https://example.test/path"),
+            Some("https://example.test/path".into())
+        );
+        assert_eq!(validate_hyperlink_uri(b"javascript:alert(1)"), None);
+        assert_eq!(validate_hyperlink_uri(b"https://example.test/\x1b"), None);
+        assert_eq!(validate_hyperlink_uri(&vec![b'a'; 2049]), None);
+    }
+
+    #[test]
+    fn hyperlink_spans_map_only_their_visible_cells() {
+        let span = HyperlinkSpan {
+            start_row: 4,
+            start_col: 2,
+            end_row: 5,
+            end_col: 3,
+            uri: "https://example.test".into(),
+        };
+        assert!(hyperlink_contains(&span, 4, 2));
+        assert!(!hyperlink_contains(&span, 5, 3));
+
+        assert_eq!(
+            visible_hyperlink_ranges(&std::collections::VecDeque::from([span]), 4, 2, 8),
+            vec![vec![(2, 8)], vec![(0, 3)]]
+        );
+    }
+
+    #[test]
+    fn osc8_parser_records_visible_link_span() {
+        let callbacks = TerminalCallbacks::default();
+        let links = callbacks.links.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU16::new(20).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(b"\x1b]8;;https://example.test\x1b\\linked\r\nnext\x1b]8;;\x1b\\");
+
+        let links = links.lock().unwrap();
+        assert_eq!(links.spans.len(), 1);
+        assert_eq!(links.spans[0].start_col, 0);
+        assert_eq!(links.spans[0].end_row, 1);
+        assert_eq!(links.spans[0].end_col, 4);
+        assert_eq!(links.spans[0].uri, "https://example.test");
+        assert!(hyperlink_contains(&links.spans[0], 1, 3));
+        assert!(!hyperlink_contains(&links.spans[0], 1, 4));
+    }
+
+    #[test]
+    fn osc133_parser_captures_command_exit_code_and_duration() {
+        let callbacks = TerminalCallbacks::default();
+        let blocks = callbacks.command_blocks.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(40).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(
+            b"\x1b]133;A\x07\x1b]133;B\x07echo hello\x1b]133;C\x07\r\nhello\r\n\x1b]133;D;0\x07",
+        );
+
+        let blocks = blocks.lock().unwrap();
+        assert_eq!(blocks.blocks.len(), 1);
+        assert_eq!(blocks.blocks[0].command, "echo hello");
+        assert!(blocks.blocks[0].output.contains("hello"));
+        assert_eq!(blocks.blocks[0].exit_code, Some(0));
+        assert!(blocks.blocks[0].end_row >= blocks.blocks[0].start_row);
+    }
+
+    #[test]
+    fn osc133_command_history_drops_oldest_blocks_at_the_limit() {
+        let callbacks = TerminalCallbacks::default();
+        let blocks = callbacks.command_blocks.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(8).unwrap(),
+            std::num::NonZeroU16::new(2048).unwrap(),
+            8,
+            callbacks,
+        );
+        for _ in 0..super::MAX_COMMAND_BLOCKS + 2 {
+            parser.process(b"\x1b]133;B\x07x\x1b]133;C\x07\x1b]133;D;0\x07");
+        }
+
+        assert_eq!(
+            blocks.lock().unwrap().blocks.len(),
+            super::MAX_COMMAND_BLOCKS
+        );
+    }
+
+    #[test]
+    fn osc133_history_persists_only_when_opted_in() {
+        let path =
+            std::env::temp_dir().join(format!("rusmux-history-opt-in-{}.log", std::process::id()));
+        let disabled = TerminalCallbacks {
+            history_path: Some(path.clone()),
+            ..TerminalCallbacks::default()
+        };
+        let mut disabled_parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(40).unwrap(),
+            8,
+            disabled,
+        );
+        disabled_parser
+            .process(b"\x1b]133;B\x07echo private\x1b]133;C\x07\r\nprivate\r\n\x1b]133;D;0\x07");
+        assert!(!path.exists());
+
+        let callbacks = TerminalCallbacks {
+            history_path: Some(path.clone()),
+            ..TerminalCallbacks::default()
+        };
+        callbacks
+            .history_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(40).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(b"\x1b]133;B\x07echo hello\x1b]133;C\x07\r\nhello\r\n\x1b]133;D;0\x07");
+
+        let history = super::history::SessionHistory::load(&path).unwrap();
+        assert_eq!(history.search("hello").len(), 1);
+        assert!(history.search("hello")[0].output.contains("hello"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn efficiency_mode_only_throttles_inactive_children_when_enabled() {
+        assert!(should_throttle_child(true, false, false));
+        assert!(!should_throttle_child(true, false, true));
+        assert!(!should_throttle_child(false, false, false));
+        assert!(should_throttle_child(false, true, false));
+        assert!(!should_throttle_child(false, true, true));
+    }
+
+    #[test]
+    fn working_set_trim_only_targets_live_inactive_processes() {
+        assert!(should_trim_working_set(false, true, true));
+        assert!(!should_trim_working_set(true, true, true));
+        assert!(!should_trim_working_set(false, false, true));
+        assert!(!should_trim_working_set(false, true, false));
+    }
+
+    #[test]
+    fn pause_only_targets_live_background_processes() {
+        assert!(can_pause_terminal(false, true));
+        assert!(!can_pause_terminal(true, true));
+        assert!(!can_pause_terminal(false, false));
     }
 }

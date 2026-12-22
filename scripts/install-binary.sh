@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-set_default=1
+set_default=0
 for arg in "$@"; do
     case "$arg" in
+        --set-default) set_default=1 ;;
         --no-default) set_default=0 ;;
-        -h|--help) printf 'Usage: sh install-binary.sh [--no-default]\n'; exit 0 ;;
+        -h|--help) printf 'Usage: sh install-binary.sh [--set-default]\n'; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$arg" >&2; exit 2 ;;
     esac
 done

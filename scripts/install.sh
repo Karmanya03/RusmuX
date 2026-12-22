@@ -1,19 +1,19 @@
 #!/bin/sh
 set -eu
 
-set_default=1
+set_default=0
 for arg in "$@"; do
     case "$arg" in
         --set-default) set_default=1 ;;
         --no-default) set_default=0 ;;
         -h|--help)
             cat <<'HELP'
-Usage: scripts/install.sh [--no-default]
+Usage: scripts/install.sh [--set-default]
 
 Build Rusmux in release mode and install it for the current user.
-On supported Linux distributions, register the system-wide
-x-terminal-emulator alternative (requires sudo). Use --no-default to
-install Rusmux without changing that system setting.
+By default, this does not change system-wide terminal settings. On
+supported Linux distributions, --set-default registers the system-wide
+x-terminal-emulator alternative and requires sudo.
 HELP
             exit 0
             ;;
@@ -51,7 +51,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --release
+cargo build --manifest-path "$repo_root/Cargo.toml" --release --locked
 release_bin="$repo_root/target/release/rusmux"
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo_root/Cargo.toml" | head -n 1)
 if [ ! -x "$release_bin" ]; then
