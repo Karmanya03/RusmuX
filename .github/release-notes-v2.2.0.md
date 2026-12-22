@@ -9,6 +9,7 @@ RusmuX 2.2.0 expands the terminal compatibility layer with tested replies to com
 - The conformance tests cover character and line insertion/erasure, scroll regions, cursor and mouse modes, alternate screen, true color, scrollback, wrapping, and arbitrary input split points.
 - Linux, macOS, and Windows CI each run formatting, Clippy, tests, and an optimized build.
 - `RUSMUX_PROFILE_RENDER=1` logs rolling p50/p95 frame composition and composition-plus-presentation timing for local performance work.
+- Workspace restore now remembers valid OSC 7 working directories per pane; Bash, Zsh, Fish, and PowerShell integrations report the current directory.
 
 ### Known limits
 

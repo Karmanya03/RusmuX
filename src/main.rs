@@ -324,6 +324,7 @@ struct Terminal {
     parser_failed: bool,
     query_pending: Vec<u8>,
     command_blocks: Arc<Mutex<CommandBlockState>>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
     history_path: PathBuf,
     history_enabled: Arc<AtomicBool>,
     session_history: Arc<Mutex<history::SessionHistory>>,
@@ -414,6 +415,7 @@ struct TerminalCallbacks {
     title: Mutex<String>,
     links: Arc<Mutex<HyperlinkState>>,
     command_blocks: Arc<Mutex<CommandBlockState>>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
     history_path: Option<PathBuf>,
     history_enabled: Arc<AtomicBool>,
     session_history: Arc<Mutex<history::SessionHistory>>,
@@ -486,6 +488,7 @@ impl Default for TerminalCallbacks {
             title: Mutex::new(String::new()),
             links: Arc::new(Mutex::new(HyperlinkState::default())),
             command_blocks: Arc::new(Mutex::new(CommandBlockState::default())),
+            directory: Arc::new(Mutex::new(None)),
             history_path: None,
             history_enabled: Arc::new(AtomicBool::new(false)),
             session_history: Arc::new(Mutex::new(history::SessionHistory::default())),
@@ -500,6 +503,12 @@ impl vt100::Callbacks for TerminalCallbacks {
     }
 
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.first().copied() == Some(b"7") {
+            if let Some(path) = params.get(1).and_then(|value| parse_osc7_path(value)) {
+                *self.directory.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+            }
+            return;
+        }
         if params.first().copied() == Some(b"133") {
             record_command_block(
                 screen,
@@ -786,6 +795,55 @@ fn validate_hyperlink_uri(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(uri.to_owned())
+}
+
+fn parse_osc7_path(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() || bytes.len() > 8192 {
+        return None;
+    }
+    let uri = std::str::from_utf8(bytes).ok()?;
+    let authority_and_path = uri.strip_prefix("file://")?;
+    let (authority, path) = authority_and_path.split_once('/')?;
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(path.len() + 1);
+    decoded.push(b'/');
+    let mut chars = path.bytes();
+    while let Some(byte) = chars.next() {
+        if byte == b'%' {
+            let high = hex_value(chars.next()?)?;
+            let low = hex_value(chars.next()?)?;
+            decoded.push((high << 4) | low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let path_text = std::str::from_utf8(&decoded).ok()?;
+    #[cfg(windows)]
+    let path = {
+        let mut path = PathBuf::from(path_text);
+        if path.as_os_str().len() >= 3 {
+            let text = path.to_string_lossy();
+            let bytes = text.as_bytes();
+            if bytes[0] == b'/' && bytes[2] == b':' {
+                path = PathBuf::from(&text[1..]);
+            }
+        }
+        path
+    };
+    #[cfg(not(windows))]
+    let path = PathBuf::from(path_text);
+    (path.is_absolute() && path.as_os_str().len() <= 4096 && path.is_dir()).then_some(path)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn hyperlink_contains(span: &HyperlinkSpan, row: u64, col: u16) -> bool {
@@ -1282,12 +1340,14 @@ fn main() -> Result<()> {
                 Vec::new()
             },
         };
+        let layout = layouts.get(index);
         let (terminal, output_rx) = match spawn_shell(
             &command,
             proxy.clone(),
             cols,
             rows,
             settings.scrollback,
+            layout.and_then(|layout| layout.left_directory.as_deref()),
             HistoryCapture {
                 path: history_path.clone(),
                 enabled: history_enabled.clone(),
@@ -1301,7 +1361,6 @@ fn main() -> Result<()> {
                 break;
             }
         };
-        let layout = layouts.get(index);
         tabs.push(TerminalTab {
             terminal,
             output_rx,
@@ -1324,6 +1383,7 @@ fn main() -> Result<()> {
                 pane_cols,
                 pane_rows,
                 settings.scrollback,
+                layout.and_then(|layout| layout.right_directory.as_deref()),
                 HistoryCapture {
                     path: history_path.clone(),
                     enabled: history_enabled.clone(),
@@ -1801,6 +1861,7 @@ fn spawn_shell(
     cols: u16,
     rows: u16,
     scrollback: usize,
+    working_directory: Option<&Path>,
     history_capture: HistoryCapture,
 ) -> Result<(Terminal, Receiver<Vec<u8>>)> {
     let pty_system = native_pty_system();
@@ -1817,6 +1878,9 @@ fn spawn_shell(
         .as_deref()
         .map(CommandBuilder::new)
         .unwrap_or_else(CommandBuilder::new_default_prog);
+    if let Some(directory) = working_directory.filter(|path| path.is_dir()) {
+        command.cwd(directory);
+    }
     for arg in &args.command_args {
         command.arg(arg);
     }
@@ -1865,6 +1929,7 @@ fn spawn_shell(
     };
     let links = callbacks.links.clone();
     let command_blocks = callbacks.command_blocks.clone();
+    let directory = callbacks.directory.clone();
     let parser = vt100::Parser::new_with_callbacks(
         NonZeroU16::new(rows).context("zero terminal rows")?,
         NonZeroU16::new(cols).context("zero terminal columns")?,
@@ -1876,6 +1941,7 @@ fn spawn_shell(
             parser,
             links,
             command_blocks,
+            directory,
             graphics: graphics::KittyGraphics::default(),
             writer,
             master: pair.master,
@@ -1995,6 +2061,7 @@ fn drain_pane_output(
                             title: Mutex::new(String::new()),
                             links: terminal.links.clone(),
                             command_blocks: terminal.command_blocks.clone(),
+                            directory: terminal.directory.clone(),
                             history_path: Some(terminal.history_path.clone()),
                             history_enabled: terminal.history_enabled.clone(),
                             session_history: terminal.session_history.clone(),
@@ -2217,6 +2284,7 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
+            None,
             HistoryCapture {
                 path: self.history_path.clone(),
                 enabled: self.history_enabled.clone(),
@@ -2318,6 +2386,7 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
+            None,
             HistoryCapture {
                 path: self.history_path.clone(),
                 enabled: self.history_enabled.clone(),
@@ -2406,6 +2475,11 @@ impl App {
                     custom_title: tab.custom_title.clone(),
                     split: tab.right.is_some(),
                     split_ratio: tab.split_ratio,
+                    left_directory: terminal_directory(&tab.terminal),
+                    right_directory: tab
+                        .right
+                        .as_ref()
+                        .and_then(|pane| terminal_directory(&pane.terminal)),
                 })
                 .collect(),
             active_tab: self.active_tab,
@@ -4741,6 +4815,14 @@ impl App {
     }
 }
 
+fn terminal_directory(terminal: &Terminal) -> Option<PathBuf> {
+    terminal
+        .directory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 fn percentile_ms(sorted_samples: &[Duration], percentile: usize) -> f64 {
     if sorted_samples.is_empty() {
         return 0.0;
@@ -6263,6 +6345,51 @@ mod security_tests {
         assert_eq!(validate_hyperlink_uri(b"https://example.test/\x1b"), None);
         assert_eq!(validate_hyperlink_uri(b"https://example.test/a b"), None);
         assert_eq!(validate_hyperlink_uri(&vec![b'a'; 2049]), None);
+    }
+
+    #[test]
+    fn osc7_paths_require_local_absolute_existing_directories() {
+        let temp = std::env::temp_dir();
+        let encoded = temp.to_string_lossy().replace(' ', "%20");
+        let uri = format!(
+            "file://localhost/{}",
+            encoded.replace('\\', "/").trim_start_matches('/')
+        );
+        assert_eq!(super::parse_osc7_path(uri.as_bytes()), Some(temp));
+        assert_eq!(super::parse_osc7_path(b"file://remote.example/tmp"), None);
+        assert_eq!(super::parse_osc7_path(b"file:///tmp/%GG"), None);
+        assert_eq!(
+            super::parse_osc7_path(b"file:///this/path/does/not/exist"),
+            None
+        );
+        assert_eq!(super::parse_osc7_path(&vec![b'a'; 8193]), None);
+    }
+
+    #[test]
+    fn osc7_callbacks_keep_the_last_valid_directory() {
+        let encoded = std::env::temp_dir().to_string_lossy().replace(' ', "%20");
+        let uri = format!(
+            "file://localhost/{}",
+            encoded.replace('\\', "/").trim_start_matches('/')
+        );
+        let callbacks = TerminalCallbacks::default();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU16::new(20).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(format!("\x1b]7;{uri}\x07").as_bytes());
+        let expected = std::env::temp_dir();
+        assert_eq!(
+            parser.callbacks().directory.lock().unwrap().as_deref(),
+            Some(expected.as_path())
+        );
+        parser.process(b"\x1b]7;file://remote.invalid/tmp\x07");
+        assert_eq!(
+            parser.callbacks().directory.lock().unwrap().as_deref(),
+            Some(expected.as_path())
+        );
     }
 
     #[test]

@@ -22,6 +22,8 @@ function global:prompt {
     } else {
         1
     }
+    $cwdUri = [System.Uri]::new((Get-Location).Path).AbsoluteUri
+    [Console]::Write("$([char]27)]7;$cwdUri$([char]7)")
     [Console]::Write("$([char]27)]133;D;$exitCode$([char]7)$([char]27)]133;A$([char]7)")
     $promptText = @(& $global:__RusmuXOriginalPrompt) -join ''
     return "$promptText$([char]27)]133;B$([char]7)"
