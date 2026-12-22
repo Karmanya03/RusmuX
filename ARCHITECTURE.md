@@ -14,7 +14,7 @@ flowchart LR
     Reader[PTY reader thread]
     Parser[vt100 screen parser]
     Callbacks[Terminal callbacks]
-    Graphics[Bounded Kitty PNG side channel]
+    Graphics[Bounded Kitty image protocol side channel]
     Renderer[Cell renderer]
     Font[swash/Skrifa font scaler and glyph cache]
     Frame[CPU cell and glyph framebuffer]
@@ -29,7 +29,8 @@ flowchart LR
     PTY --> Reader
     Reader -->|event-loop user event| UI
     UI --> Parser
-    UI --> Graphics
+    UI -->|preserve original PTY bytes| Graphics
+    Graphics -->|bounded protocol replies| PTY
     Parser --> Callbacks
     Parser --> Renderer
     Graphics --> Renderer
@@ -101,7 +102,7 @@ On Windows, efficiency mode is disabled by default and can be enabled in prefere
 1. Parse `--shell` and trailing command arguments. If no shell is specified, auto-detect the machine's shell: on Windows prefer PowerShell 7, then Windows PowerShell, then `cmd.exe`; on Unix prefer `$SHELL`, then the login shell from `/etc/passwd`, then the platform fallback list (zsh first on macOS; bash, zsh, fish, then sh on Linux).
 2. Load preferences first, then create a hidden native window using the saved size and decoration settings, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), calculate the initial rows and columns from pixel size, padding, and cell metrics, and build the local startup banner. Initialize the AccessKit adapter before showing the window.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
-4. Parse PTY output, answer supported terminal queries, and scan a bounded side channel for Kitty direct-PNG sequences. Render the active tab's one or two panes and tab strip when the window requests a redraw.
+4. Parse PTY output, track DEC focus and synchronized-update modes, answer supported terminal queries, and scan bounded side channels for Kitty image sequences and replies. Render the active tab's one or two panes and tab strip when the window requests a redraw.
 5. On resize, update every tab and pane's PTY/parser dimensions. Closing a pane or tab terminates only its child processes; closing the window terminates all remaining processes.
 
 Keyboard shortcuts create/switch/close tabs, split a tab into two side-by-side PTYs, focus either pane, and spawn another RusmuX process for a separate window. The quick-action palette launches a fixed, allowlisted list of commands in new tabs through the autodetected shell: PowerShell (`-NoLogo -Command ...`) or `cmd.exe` (`/D /C ...`) on Windows, and the login shell (`-l -c ...`) on Linux/macOS. It never passes user-provided text to the shell. Each action stores a Unix command and a Windows PowerShell command, so platform-specific entries such as system information and disk usage show and run the matching variant. Appearance settings are read from and saved to a user TOML file. The palette covers formatting, Clippy, tests, `cargo audit`, Git review, system information, and disk usage. `RUSMUX_RENDERER=software` forces the fallback; `RUSMUX_RENDERER=gpu` makes WGPU initialization mandatory. `RUSMUX_PROFILE_RENDER=1` logs rolling p50/p95 CPU frame composition and composition-plus-presentation times every 120 redraws.
@@ -145,7 +146,7 @@ The Linux/macOS installer performs a user install and changes no system-wide ter
 
 ## Current design limits
 
-The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU copies packed pixels and performs channel conversion/presentation when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. No Kitty performance-parity claim is made: repeatable, controlled comparisons against a named Kitty version on matching hardware have not been run. The current Kitty graphics support handles bounded direct PNG upload, chunking, basic placement/reuse, and deletion; it does not implement the entire protocol. RusmuX answers common cursor/status, device-attribute, OSC color, DEC mode, text-grid, cell-pixel and terminal-pixel queries, while complete VT/ECMA-48 conformance still requires a broader external corpus and interactive application compatibility checks. Nested panes and Sixel/iTerm2 image protocols remain unsupported. Ligature shaping for ASCII runs is implemented through `swash`.
+The renderer rasterizes cells and glyphs into a CPU framebuffer; WGPU copies packed pixels and performs channel conversion/presentation when available, and softbuffer is the fallback. It is not yet a GPU cell/glyph renderer. No Kitty performance-parity claim is made: repeatable, controlled comparisons against a named Kitty version on matching hardware have not been run. The current bounded Kitty graphics subset handles direct PNG/RGB/RGBA uploads, chunking, storage and reuse, cropping, cell-pixel offsets, protocol/feature queries, acknowledgements, and basic deletion; file/SHM transfer, animation, z-order, and all deletion selectors remain unsupported. RusmuX answers common cursor/status, device-attribute, OSC color, DEC mode, text-grid, cell-pixel and terminal-pixel queries, while complete VT/ECMA-48 conformance still requires a broader external corpus and interactive vim/tmux compatibility checks. Nested panes and Sixel/iTerm2 image protocols remain unsupported. Linux/macOS desktop use has not been validated on physical machines, and Windows/macOS packages are unsigned. Ligature shaping for ASCII runs is implemented through `swash`.
 
 The supplied logo is embedded into the executable for the window icon. The install script uses generated PNG sizes for the Linux desktop launcher and builds a macOS `.icns` bundle from the same source. Run `cargo run --example generate-icons` after replacing the logo.
 
