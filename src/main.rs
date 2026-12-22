@@ -41,6 +41,7 @@ mod renderer;
 mod settings;
 mod shell;
 mod storage;
+mod terminal_modes;
 mod terminal_queries;
 mod workspace;
 
@@ -323,6 +324,7 @@ struct Terminal {
     output_paused: bool,
     parser_failed: bool,
     query_pending: Vec<u8>,
+    modes: terminal_modes::TerminalModes,
     command_blocks: Arc<Mutex<CommandBlockState>>,
     directory: Arc<Mutex<Option<PathBuf>>>,
     history_path: PathBuf,
@@ -1820,9 +1822,10 @@ fn main() -> Result<()> {
                         }
                         app.window.request_redraw();
                     }
-                    WindowEvent::Focused(false) => {
+                    WindowEvent::Focused(focused) => {
                         app.modifiers = ModifiersState::empty();
                         app.mouse_down = None;
+                        app.send_focus_event(focused);
                     }
                     _ => {}
                 }
@@ -1955,6 +1958,7 @@ fn spawn_shell(
             output_paused: false,
             parser_failed: false,
             query_pending: Vec::new(),
+            modes: terminal_modes::TerminalModes::default(),
             history_path: history_capture.path,
             history_enabled: history_capture.enabled,
             session_history: history_capture.entries,
@@ -2016,6 +2020,7 @@ fn terminal_query_responses(
         ),
         (1003, mouse_mode == vt100::MouseProtocolMode::AnyMotion),
         (1006, mouse_encoding == MouseProtocolEncoding::Sgr),
+        (1004, terminal.modes.focus_reporting()),
         (2004, screen.bracketed_paste()),
     ];
     terminal_queries::responses(
@@ -2047,6 +2052,7 @@ fn drain_pane_output(
                     continue;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    terminal.modes.process(&bytes);
                     terminal.parser.process(&bytes);
                     let (row, col) = terminal.parser.screen().cursor_position();
                     terminal.graphics.feed(&bytes, col, row);
@@ -2184,6 +2190,23 @@ impl App {
             &mut right.terminal
         } else {
             &mut tab.terminal
+        }
+    }
+
+    fn send_focus_event(&mut self, focused: bool) {
+        let terminal = self.active_terminal_mut();
+        if !terminal.modes.focus_reporting()
+            || !*terminal.alive.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            return;
+        }
+        let sequence = if focused {
+            b"\x1b[I".as_slice()
+        } else {
+            b"\x1b[O".as_slice()
+        };
+        if let Err(err) = terminal.writer.write_all(sequence) {
+            eprintln!("rusmux: could not send terminal focus report: {err}");
         }
     }
 

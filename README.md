@@ -31,6 +31,7 @@ RusmuX 2.2.0 development expands terminal replies and VT coverage on top of 2.1.
 - Parse common VT-style output, alternate screens, ANSI attributes, 256-color and RGB cells, and bounded scrollback.
 - Handle keyboard navigation, Ctrl-letter input, clipboard copy/paste, bracketed paste, and drag selection.
 - Support xterm mouse reporting (SGR, legacy and UTF-8 encodings; press, release, motion and wheel events) for terminal programs, with `Shift` held to keep local selection. Application cursor keys and DECSCUSR cursor styles (block, bar, underline) are supported too.
+- Report standard focus-in and focus-out events to the active pane when a program enables DEC private mode 1004; the reported mode is also available through DECRQM.
 - Open multiple independent PTY tabs in one window, switch with `Ctrl+Tab`, and open separate windows with `Ctrl+Shift+N`.
 - Split a tab into two independently running shell panes with `Ctrl+Shift+D`; drag the divider to resize them, focus either pane with `Alt+Left` / `Alt+Right`, and close the focused pane with `Ctrl+Shift+W`.
 - Restore the last window's tab/split layout, custom tab names, and shell working directories at startup; each restored pane starts a fresh shell. Working-directory restore uses OSC 7 reports from the shell integrations documented below.

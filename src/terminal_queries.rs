@@ -171,7 +171,7 @@ mod tests {
             80,
             800,
             480,
-            &[(1, true), (25, false), (2004, true)],
+            &[(1, true), (25, false), (1004, true), (2004, true)],
             0x0011_2233,
             0x0044_5566,
         )
@@ -238,8 +238,8 @@ mod tests {
     #[test]
     fn reports_known_mode_queries_and_bounds_pending_bytes() {
         assert_eq!(
-            query(b"\x1b[?2026$p\x1b[?1$p\x1b[?25$p\x1b[4$p"),
-            b"\x1b[?2026;0$y\x1b[?1;1$y\x1b[?25;2$y\x1b[4;0$y"
+            query(b"\x1b[?2026$p\x1b[?1$p\x1b[?25$p\x1b[?1004$p\x1b[4$p"),
+            b"\x1b[?2026;0$y\x1b[?1;1$y\x1b[?25;2$y\x1b[?1004;1$y\x1b[4;0$y"
         );
         let mut pending = Vec::new();
         responses(&mut pending, &vec![b'x'; 1024], 0, 0, 1, 1, 0, 0, &[], 0, 0);
