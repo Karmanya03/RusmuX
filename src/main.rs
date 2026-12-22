@@ -819,15 +819,21 @@ fn parse_osc7_path(bytes: &[u8]) -> Option<PathBuf> {
             decoded.push(byte);
         }
     }
-    let mut path = PathBuf::from(std::str::from_utf8(&decoded).ok()?);
+    let path_text = std::str::from_utf8(&decoded).ok()?;
     #[cfg(windows)]
-    if path.as_os_str().len() >= 3 {
-        let text = path.to_string_lossy();
-        let bytes = text.as_bytes();
-        if bytes[0] == b'/' && bytes[2] == b':' {
-            path = PathBuf::from(&text[1..]);
+    let path = {
+        let mut path = PathBuf::from(path_text);
+        if path.as_os_str().len() >= 3 {
+            let text = path.to_string_lossy();
+            let bytes = text.as_bytes();
+            if bytes[0] == b'/' && bytes[2] == b':' {
+                path = PathBuf::from(&text[1..]);
+            }
         }
-    }
+        path
+    };
+    #[cfg(not(windows))]
+    let path = PathBuf::from(path_text);
     (path.is_absolute() && path.as_os_str().len() <= 4096 && path.is_dir()).then_some(path)
 }
 
