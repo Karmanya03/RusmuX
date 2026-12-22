@@ -23,6 +23,12 @@ pub struct ImagePlacement {
     pub placement_id: Option<u32>,
     pub columns: Option<u16>,
     pub rows: Option<u16>,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub offset_x: u16,
+    pub offset_y: u16,
 }
 
 #[derive(Default)]
@@ -282,7 +288,9 @@ impl KittyGraphics {
             let mut fields = format!("i={id}");
             if matches!(action.as_str(), "t" | "T" | "p" | "d") {
                 fields.push_str(&format!(",e={action}"));
-                for key in ["f", "t", "m", "c", "r", "p", "C", "d"] {
+                for key in [
+                    "f", "t", "m", "c", "r", "p", "C", "x", "y", "w", "h", "X", "Y", "d",
+                ] {
                     if feature_value_supported(action, key, params.get(key).map(String::as_str)) {
                         fields.push_str(&format!(",{key}={}", params[key]));
                     }
@@ -407,6 +415,18 @@ impl KittyGraphics {
             placement_id,
             columns: params.get("c").and_then(|v| v.parse().ok()),
             rows: params.get("r").and_then(|v| v.parse().ok()),
+            source_x: params.get("x").and_then(|v| v.parse().ok()).unwrap_or(0),
+            source_y: params.get("y").and_then(|v| v.parse().ok()).unwrap_or(0),
+            source_width: params
+                .get("w")
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v > 0),
+            source_height: params
+                .get("h")
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v > 0),
+            offset_x: params.get("X").and_then(|v| v.parse().ok()).unwrap_or(0),
+            offset_y: params.get("Y").and_then(|v| v.parse().ok()).unwrap_or(0),
         });
     }
 
@@ -469,6 +489,9 @@ fn feature_value_supported(action: &str, key: &str, value: Option<&str>) -> bool
         ("t" | "T", "m", Some("0" | "1")) => true,
         ("T" | "p", "c" | "r", Some(value)) => value.parse::<u16>().is_ok_and(|v| v > 0),
         ("T" | "p", "p", Some(value)) => value.parse::<u32>().is_ok_and(|v| v > 0),
+        ("T" | "p", "x" | "y" | "w" | "h" | "X" | "Y", Some(value)) => {
+            value.parse::<u32>().is_ok_and(|v| v > 0)
+        }
         ("p", "C", Some("1")) => true,
         ("d", "d", Some("a" | "A" | "i" | "I")) => true,
         _ => false,
@@ -581,7 +604,10 @@ mod tests {
     fn graphics_query_reports_only_supported_features() {
         let mut graphics = KittyGraphics::default();
         let query = apc("a=q,i=7,e=T,c=2,x=1", "");
-        assert_eq!(graphics.feed(&query, 0, 0), b"\x1b_Gi=7,e=T,c=2;OK\x1b\\");
+        assert_eq!(
+            graphics.feed(&query, 0, 0),
+            b"\x1b_Gi=7,e=T,c=2,x=1;OK\x1b\\"
+        );
         assert!(graphics.images.is_empty());
     }
 
@@ -626,5 +652,19 @@ mod tests {
     fn raw_image_dimensions_are_bounded_before_allocation() {
         let params = super::parse_params(b"s=4294967295,v=4294967295");
         assert!(decode_payload("32", &params, &[]).is_none());
+    }
+
+    #[test]
+    fn raw_image_placement_preserves_crop_and_cell_pixel_offsets() {
+        let mut graphics = KittyGraphics::default();
+        let payload = STANDARD.encode([1, 2, 3, 4, 5, 6]);
+        graphics.feed(&apc("a=T,f=24,s=2,v=1,i=88", &payload), 3, 4);
+        let placed = graphics.feed(&apc("a=p,i=88,x=1,w=1,X=2,Y=3,c=1", ""), 5, 6);
+        assert_eq!(placed, b"\x1b_Gi=88;OK\x1b\\");
+        let placement = graphics.placements().last().unwrap();
+        assert_eq!(placement.source_x, 1);
+        assert_eq!(placement.source_width, Some(1));
+        assert_eq!(placement.offset_x, 2);
+        assert_eq!(placement.offset_y, 3);
     }
 }
