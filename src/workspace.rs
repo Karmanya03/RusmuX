@@ -1,7 +1,9 @@
+use crate::storage;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
 
+const MAX_WORKSPACE_BYTES: u64 = 128 * 1024;
 const MAX_TABS: usize = 32;
 const MAX_TITLE_CHARS: usize = 64;
 pub const MIN_SPLIT_RATIO: f32 = 0.2;
@@ -31,8 +33,7 @@ impl Workspace {
         if !path.exists() {
             return Ok(None);
         }
-        let source = fs::read_to_string(path)
-            .with_context(|| format!("reading workspace file {}", path.display()))?;
+        let source = storage::read_limited_string(path, MAX_WORKSPACE_BYTES, "workspace file")?;
         let workspace: Self = toml::from_str(&source)
             .with_context(|| format!("parsing workspace file {}", path.display()))?;
         workspace.validate()?;
@@ -41,18 +42,8 @@ impl Workspace {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        let parent = path.parent().context("workspace path has no parent")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating workspace directory {}", parent.display()))?;
         let text = toml::to_string_pretty(self).context("serializing workspace")?;
-        let temp = path.with_file_name(format!("workspace.toml.{}.tmp", std::process::id()));
-        fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("replacing {}", path.display()))?;
-        }
-        fs::rename(&temp, path).with_context(|| format!("installing {}", path.display()))?;
-        Ok(())
+        storage::write_private_atomic(path, &text)
     }
 
     fn validate(&self) -> Result<()> {
@@ -130,6 +121,17 @@ mod tests {
             active_right_pane: true,
         };
         assert!(workspace.validate().is_err());
+    }
+
+    #[test]
+    fn workspace_rejects_oversized_files() {
+        let path = std::env::temp_dir().join(format!(
+            "rusmux-workspace-large-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "x".repeat(200 * 1024)).unwrap();
+        assert!(Workspace::load(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

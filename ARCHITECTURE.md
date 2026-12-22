@@ -83,7 +83,9 @@ Input travels in the opposite direction: window key or paste events are encoded 
 | Terminal callbacks | `TerminalCallbacks` | Capture OSC titles, bounded OSC 8 links, and bounded OSC 133 command metadata |
 | Rendering | `swash`/`skrifa` + `pixels`/WGPU + `softbuffer` | Rasterize text and terminal cells into a reusable packed CPU frame; copy it directly to the WGPU texture, swizzle color channels in a cached GPU shader, and present it, with a software window-surface fallback |
 | Inline graphics | `graphics::KittyGraphics` + `image` | Bounded side-channel parser for direct PNG Kitty transfers, chunk assembly, a capped image cache, basic placements, and deletion |
-| Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled |
+| Clipboard | `arboard` | Copy selected text and paste text, including bracketed-paste delimiters when enabled; pasted control characters are stripped and multi-line pastes require confirmation |
+| Preferences and local storage | `settings.rs`, `workspace.rs`, `history.rs`, `storage.rs` | Validate and persist preferences, workspace layout, and opt-in local history; atomic private writes, size limits, and symlink refusal |
+| Startup banner | `banner.rs` | Build the local cyber-security welcome card from allowlisted identity values, time-aware greeting, random art, and a security tip |
 | CLI | `clap` | Parse shell selection and command arguments |
 | Process controls | `process_controls.rs` on Windows | Apply opt-in execution-speed throttling and explicit working-set trimming to inactive PTY child processes; sample working-set sizes for the resource panel; no elevation is requested |
 
@@ -96,7 +98,7 @@ On Windows, efficiency mode is disabled by default and can be enabled in prefere
 ## Startup and runtime flow
 
 1. Parse `--shell` and trailing command arguments. If no shell is specified, auto-detect the machine's shell: on Windows prefer PowerShell 7, then Windows PowerShell, then `cmd.exe`; on Unix prefer `$SHELL`, then the login shell from `/etc/passwd`, then the platform fallback list (zsh first on macOS; bash, zsh, fish, then sh on Linux).
-2. Create a hidden native window, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), and calculate the initial rows and columns from pixel size and cell metrics. Initialize the AccessKit adapter before showing the window.
+2. Load preferences first, then create a hidden native window using the saved size and decoration settings, initialize WGPU presentation with a cached frame-conversion shader and softbuffer fallback, load a system font (or `RUSMUX_FONT`), calculate the initial rows and columns from pixel size, padding, and cell metrics, and build the local startup banner. Initialize the AccessKit adapter before showing the window.
 3. Open a PTY with those dimensions, spawn the child with `TERM=xterm-256color`, `COLORTERM=truecolor`, and `TERM_PROGRAM=Rusmux`, then split PTY reading and writing across the reader thread and UI-owned terminal state.
 4. Parse PTY output and scan a bounded side channel for Kitty direct-PNG sequences. Render the active tab's one or two panes and tab strip when the window requests a redraw.
 5. On resize, update every tab and pane's PTY/parser dimensions. Closing a pane or tab terminates only its child processes; closing the window terminates all remaining processes.
