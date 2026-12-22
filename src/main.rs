@@ -807,7 +807,8 @@ fn parse_osc7_path(bytes: &[u8]) -> Option<PathBuf> {
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    let mut decoded = Vec::with_capacity(path.len());
+    let mut decoded = Vec::with_capacity(path.len() + 1);
+    decoded.push(b'/');
     let mut chars = path.bytes();
     while let Some(byte) = chars.next() {
         if byte == b'%' {
