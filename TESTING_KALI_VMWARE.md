@@ -1,4 +1,4 @@
-# Test Rusmux in Kali Linux on VMware
+# Test RusmuX in Kali Linux on VMware
 
 This is a native Linux GUI test. Run it from Kali's logged-in desktop session, not from a text-only TTY or an SSH session without display forwarding.
 
@@ -16,19 +16,19 @@ Kali's VMware guide recommends the distro's `open-vm-tools` packages. RusmuX tri
 
 ## 2. Get the source into Kali
 
-To try the latest development features, build the current source branch (the published 1.0.0 binary does not yet include the 1.1.0 development work):
+To try the 2.2.0 development changes, build the current source branch:
 
 ```sh
-git clone https://github.com/YOUR-USERNAME/Rusmux.git
-cd Rusmux
+git clone https://github.com/Karmanya03/RusmuX.git
+cd RusmuX
 ```
 
-Replace `YOUR-USERNAME` with the GitHub account or organization that owns the repository. Before that repository exists, transfer the workspace with a VMware shared folder. Kali's shared-folder helper can be installed in `kali-tweaks` under **Virtualization**; then mount the share and copy the source to Kali's local disk (exclude `target/`, which contains host build artifacts):
+For an offline VM, transfer the workspace with a VMware shared folder. Kali's shared-folder helper can be installed in `kali-tweaks` under **Virtualization**; then mount the share and copy the source to Kali's local disk (exclude `target/`, which contains host build artifacts):
 
 ```sh
 sudo mount-shared-folders
-rsync -a --exclude target/ /mnt/hgfs/Rusmux/ "$HOME/Rusmux/"
-cd "$HOME/Rusmux"
+rsync -a --exclude target/ /mnt/hgfs/RusmuX/ "$HOME/RusmuX/"
+cd "$HOME/RusmuX"
 ```
 
 If the shared folder has a different name, use its actual directory under `/mnt/hgfs/`. Building on Kali's local disk avoids cross-filesystem build and permission issues.
@@ -64,7 +64,11 @@ In Rusmux, try these checks:
 printf 'normal \033[31mred\033[0m \033[1;32mbold green\033[0m\n'
 printf '\033]2;Rusmux title test\007'
 seq 1 1000
+printf 'grid=%s\n' "$(stty size)"
+printf '\033[14t\033[16t\033[18t\033[?1$p\033[?2004$p'
 ```
+
+The last line exercises terminal pixel/cell/grid size replies and DEC mode queries. The reply bytes may appear as control text in the shell, which is expected for this manual probe.
 
 Use `Ctrl+Shift+D` to open a second shell beside the first, `Alt+Left` / `Alt+Right` to switch focus, and `Ctrl+Shift+W` to close the focused pane. Then try this Kitty direct-PNG sample:
 
@@ -76,8 +80,9 @@ The first graphics milestone only handles direct PNG data and basic placements. 
 
 - Confirm ANSI colors and bold text render.
 - Resize the window and check that the shell prompt and `stty size` follow the new grid.
+- Open `vim`, `less`, and `top`/`htop`, then verify arrow keys, resize, alternate-screen exit, and mouse behavior. Try `tmux` if installed; compatibility is not complete, so record the first broken interaction with its escape sequence and app/version.
 - Scroll up and down through the numbered output.
 - Drag to select text, then use Ctrl+C to copy and Ctrl+V to paste. Ctrl+C without a selection should send the normal interrupt byte to the shell.
 - Type `exit` to close the shell, then close the Rusmux window.
 
-If the window fails to open, confirm this is the desktop session and that `echo "$DISPLAY $WAYLAND_DISPLAY"` shows a display. If WGPU presentation glitches in VMware, try the software backend, then power off the VM and compare VMware's **Accelerated 3D graphics** setting. Keep the VM snapshot available while testing; this app is not yet a replacement for Kali's bundled terminal.
+If the window fails to open, confirm this is the desktop session and that `echo "$DISPLAY $WAYLAND_DISPLAY"` shows a display. If WGPU presentation glitches in VMware, try the software backend, then power off the VM and compare VMware's **Accelerated 3D graphics** setting. Keep the VM snapshot available while testing; this app is still under compatibility development.

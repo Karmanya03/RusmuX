@@ -41,6 +41,7 @@ mod renderer;
 mod settings;
 mod shell;
 mod storage;
+mod terminal_queries;
 mod workspace;
 
 const TAB_BAR_HEIGHT: u32 = 32;
@@ -1918,107 +1919,45 @@ fn terminal_query_responses(
     foreground: u32,
     background: u32,
 ) -> Vec<u8> {
-    const MAX_QUERY_PENDING: usize = 256;
-    terminal.query_pending.extend_from_slice(chunk);
     let (cursor_row, cursor_col) = terminal.parser.screen().cursor_position();
-    let cols = terminal.cols;
-    let rows = terminal.rows;
-    let pending = &mut terminal.query_pending;
-    let mut responses = Vec::new();
-    let mut index = 0;
-    while index < pending.len() {
-        if pending[index] != 0x1b {
-            index += 1;
-            continue;
-        }
-        if index + 1 >= pending.len() {
-            break;
-        }
-        match pending[index + 1] {
-            b'[' => {
-                let mut end = index + 2;
-                while end < pending.len() && !(0x40..=0x7e).contains(&pending[end]) {
-                    end += 1;
-                }
-                if end >= pending.len() {
-                    break;
-                }
-                let params = &pending[index + 2..end];
-                match (pending[end], params) {
-                    (b'n', b"6") => {
-                        responses.extend_from_slice(
-                            format!("\x1b[{};{}R", cursor_row + 1, cursor_col + 1).as_bytes(),
-                        );
-                    }
-                    (b'n', b"5") => responses.extend_from_slice(b"\x1b[0n"),
-                    (b'c', b"") | (b'c', b"0") => responses.extend_from_slice(b"\x1b[?1;2c"),
-                    (b'c', b">") | (b'c', b">0") => responses.extend_from_slice(b"\x1b[>0;276;0c"),
-                    (b't', b"18") => {
-                        responses.extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
-                    }
-                    _ => {}
-                }
-                index = end + 1;
-            }
-            b']' => {
-                let mut end = index + 2;
-                let mut terminator = None;
-                while end < pending.len() {
-                    if pending[end] == 0x07 {
-                        terminator = Some((end, end + 1));
-                        break;
-                    }
-                    if pending[end] == 0x1b {
-                        if end + 1 >= pending.len() {
-                            break;
-                        }
-                        if pending[end + 1] == b'\\' {
-                            terminator = Some((end, end + 2));
-                            break;
-                        }
-                    }
-                    end += 1;
-                }
-                let Some((body_end, next)) = terminator else {
-                    break;
-                };
-                let body = &pending[index + 2..body_end];
-                if let Some(separator) = body.iter().position(|byte| *byte == b';') {
-                    let code = &body[..separator];
-                    let rest = &body[separator + 1..];
-                    if rest == b"?" {
-                        let color = match code {
-                            b"10" | b"12" => Some(foreground),
-                            b"11" => Some(background),
-                            _ => None,
-                        };
-                        if let (Some(color), Ok(code_text)) = (color, std::str::from_utf8(code)) {
-                            let red = (color >> 16) & 0xff;
-                            let green = (color >> 8) & 0xff;
-                            let blue = color & 0xff;
-                            responses.extend_from_slice(
-                                format!(
-                                    "\x1b]{};rgb:{red:02x}{red:02x}/{green:02x}{green:02x}/{blue:02x}{blue:02x}\x1b\\",
-                                    code_text
-                                )
-                                .as_bytes(),
-                            );
-                        }
-                    }
-                }
-                index = next;
-            }
-            _ => index += 1,
-        }
-    }
-    if index > 0 {
-        pending.drain(..index);
-    }
-    if pending.len() > MAX_QUERY_PENDING {
-        let excess = pending.len() - MAX_QUERY_PENDING;
-        pending.drain(..excess);
-    }
-    responses
+    let pty_size = terminal.master.get_size().ok();
+    let (pixel_width, pixel_height) = pty_size
+        .map(|size| (size.pixel_width, size.pixel_height))
+        .unwrap_or_default();
+    let screen = terminal.parser.screen();
+    let mouse_mode = screen.mouse_protocol_mode();
+    let mouse_encoding = screen.mouse_protocol_encoding();
+    let private_modes = [
+        (1, screen.application_cursor()),
+        (25, !screen.hide_cursor()),
+        (47, screen.alternate_screen()),
+        (1047, screen.alternate_screen()),
+        (1049, screen.alternate_screen()),
+        (1000, mouse_mode == vt100::MouseProtocolMode::PressRelease),
+        (
+            1002,
+            matches!(
+                mouse_mode,
+                vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion
+            ),
+        ),
+        (1003, mouse_mode == vt100::MouseProtocolMode::AnyMotion),
+        (1006, mouse_encoding == MouseProtocolEncoding::Sgr),
+        (2004, screen.bracketed_paste()),
+    ];
+    terminal_queries::responses(
+        &mut terminal.query_pending,
+        chunk,
+        cursor_row,
+        cursor_col,
+        terminal.rows,
+        terminal.cols,
+        pixel_width,
+        pixel_height,
+        &private_modes,
+        foreground,
+        background,
+    )
 }
 
 fn drain_pane_output(
