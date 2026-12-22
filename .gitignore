@@ -32,3 +32,6 @@ Thumbs.db
 *.swp
 *.swo
 *.rs.bk
+
+# Nested fuzz crate build output
+/fuzz/target/
