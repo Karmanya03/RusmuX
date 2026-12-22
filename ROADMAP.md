@@ -4,7 +4,7 @@ RusmuX now has tabs, two-pane splits, persisted preferences, a WGPU frame-presen
 
 ## Performance work
 
-Windows builds provide opt-in execution-speed throttling, explicit manual working-set trimming, a resource panel with startup-to-first-frame time and per-pane direct-child working-set measurements, and background output pause/resume through bounded PTY backpressure. This does not suspend child computation that is not writing to the PTY. Automatic timed trimming remains future work.
+Windows builds provide opt-in execution-speed throttling, explicit manual working-set trimming, a resource panel with startup-to-first-frame time and per-pane direct-child working-set measurements, and background output pause/resume through bounded PTY backpressure. All platforms also support opt-in rolling frame timing with `RUSMUX_PROFILE_RENDER=1`. These diagnostics do not yet measure input-to-visible latency or provide an apples-to-apples Kitty benchmark. Automatic timed trimming remains future work.
 
 1. Add reproducible workloads for sustained PTY output, large scrollback, Unicode text, and many small prompt updates. Record input-to-visible latency, throughput, frame time, and memory.
 2. Profile parsing, glyph rasterization, cell painting, and surface presentation separately before choosing optimizations.

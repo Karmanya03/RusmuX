@@ -8,10 +8,12 @@ RusmuX 2.2.0 expands the terminal compatibility layer with tested replies to com
 - DEC mode reports use the state tracked by the terminal parser; unsupported modes are reported as unknown.
 - The conformance tests cover character and line insertion/erasure, scroll regions, cursor and mouse modes, alternate screen, true color, scrollback, wrapping, and arbitrary input split points.
 - Linux, macOS, and Windows CI each run formatting, Clippy, tests, and an optimized build.
+- `RUSMUX_PROFILE_RENDER=1` logs rolling p50/p95 frame composition and composition-plus-presentation timing for local performance work.
 
 ### Known limits
 
 - This is a focused suite, not full VT/ECMA-48 conformance. A broader external sequence corpus and interactive vim/tmux testing remain necessary.
+- Rendering metrics are diagnostic only; no Kitty comparison or parity claim is included.
 - RusmuX does not claim Kitty performance parity. Cell/glyph drawing remains CPU-side, and controlled Kitty benchmarks have not been run.
 - Sixel/iTerm2 graphics, nested pane trees, and most Kitty graphics protocol features are not implemented.
 - Windows installer and macOS packages remain unsigned until publisher signing certificates and notarization credentials are configured.
