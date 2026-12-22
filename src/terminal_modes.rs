@@ -6,11 +6,16 @@ const MAX_PENDING: usize = 256;
 pub struct TerminalModes {
     pending: Vec<u8>,
     focus_reporting: bool,
+    synchronized_updates: bool,
 }
 
 impl TerminalModes {
     pub fn focus_reporting(&self) -> bool {
         self.focus_reporting
+    }
+
+    pub fn synchronized_updates(&self) -> bool {
+        self.synchronized_updates
     }
 
     pub fn process(&mut self, chunk: &[u8]) {
@@ -38,13 +43,14 @@ impl TerminalModes {
             if matches!(self.pending[end], b'h' | b'l') {
                 let enabled = self.pending[end] == b'h';
                 let params = &self.pending[index + 2..end];
-                let is_focus_mode = params.strip_prefix(b"?").is_some_and(|params| {
-                    params
-                        .split(|byte| *byte == b';')
-                        .any(|mode| mode == b"1004")
-                });
-                if is_focus_mode {
-                    self.focus_reporting = enabled;
+                if let Some(params) = params.strip_prefix(b"?") {
+                    for mode in params.split(|byte| *byte == b';') {
+                        match mode {
+                            b"1004" => self.focus_reporting = enabled,
+                            b"2026" => self.synchronized_updates = enabled,
+                            _ => {}
+                        }
+                    }
                 }
             }
             index = end + 1;
@@ -82,6 +88,24 @@ mod tests {
             modes.process(&sequence[..split]);
             modes.process(&sequence[split..]);
             assert!(modes.focus_reporting(), "split point {split}");
+        }
+    }
+
+    #[test]
+    fn tracks_synchronized_updates_across_set_reset_and_chunk_splits() {
+        let mut modes = TerminalModes::default();
+        modes.process(b"\x1b[?2026;1004h");
+        assert!(modes.synchronized_updates());
+        assert!(modes.focus_reporting());
+        modes.process(b"\x1b[?2026l");
+        assert!(!modes.synchronized_updates());
+
+        let sequence = b"\x1b[?2026h";
+        for split in 0..=sequence.len() {
+            let mut modes = TerminalModes::default();
+            modes.process(&sequence[..split]);
+            modes.process(&sequence[split..]);
+            assert!(modes.synchronized_updates(), "split point {split}");
         }
     }
 

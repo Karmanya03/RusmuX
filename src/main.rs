@@ -1576,7 +1576,7 @@ fn main() -> Result<()> {
                 if active_changed {
                     app.update_window_title();
                 }
-                if any_changed {
+                if any_changed && !app.active_terminal().modes.synchronized_updates() {
                     app.window.request_redraw();
                 }
             }
@@ -2021,6 +2021,7 @@ fn terminal_query_responses(
         (1003, mouse_mode == vt100::MouseProtocolMode::AnyMotion),
         (1006, mouse_encoding == MouseProtocolEncoding::Sgr),
         (1004, terminal.modes.focus_reporting()),
+        (2026, terminal.modes.synchronized_updates()),
         (2004, screen.bracketed_paste()),
     ];
     terminal_queries::responses(
