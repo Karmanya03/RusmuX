@@ -1,7 +1,7 @@
 use crate::storage;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_WORKSPACE_BYTES: u64 = 128 * 1024;
 const MAX_TABS: usize = 32;
@@ -26,6 +26,10 @@ pub struct WorkspaceTab {
     pub split: bool,
     #[serde(default = "default_split_ratio")]
     pub split_ratio: f32,
+    #[serde(default)]
+    pub left_directory: Option<PathBuf>,
+    #[serde(default)]
+    pub right_directory: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -69,6 +73,17 @@ impl Workspace {
             {
                 bail!("workspace contains an invalid custom tab title");
             }
+            for directory in [&tab.left_directory, &tab.right_directory]
+                .into_iter()
+                .flatten()
+            {
+                if directory.as_os_str().len() > 4096 || !directory.is_absolute() {
+                    bail!("workspace contains an invalid working directory");
+                }
+            }
+            if tab.right_directory.is_some() && !tab.split {
+                bail!("workspace contains a right-pane directory without a split");
+            }
         }
         Ok(())
     }
@@ -88,11 +103,15 @@ mod tests {
                     custom_title: Some("Editor".into()),
                     split: true,
                     split_ratio: 0.65,
+                    left_directory: Some(std::env::temp_dir()),
+                    right_directory: None,
                 },
                 WorkspaceTab {
                     custom_title: None,
                     split: false,
                     split_ratio: 0.5,
+                    left_directory: None,
+                    right_directory: None,
                 },
             ],
             active_tab: 0,
@@ -103,6 +122,7 @@ mod tests {
         assert_eq!(loaded.tabs[0].custom_title.as_deref(), Some("Editor"));
         assert!(loaded.tabs[0].split);
         assert_eq!(loaded.tabs[0].split_ratio, 0.65);
+        assert_eq!(loaded.tabs[0].left_directory, Some(std::env::temp_dir()));
         assert!(!loaded.tabs[1].split);
         assert_eq!(loaded.active_tab, 0);
         assert!(loaded.active_right_pane);
@@ -116,6 +136,8 @@ mod tests {
                 custom_title: None,
                 split: false,
                 split_ratio: 0.5,
+                left_directory: None,
+                right_directory: None,
             }],
             active_tab: 0,
             active_right_pane: true,
@@ -149,5 +171,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(workspace.tabs[0].split_ratio, 0.5);
+        assert_eq!(workspace.tabs[0].left_directory, None);
     }
 }

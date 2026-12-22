@@ -3,6 +3,11 @@
 
 __rusmux_prompt_command() {
     local status=$?
+    local cwd_url=${PWD//%/%25}
+    cwd_url=${cwd_url// /%20}
+    cwd_url=${cwd_url//#/%23}
+    cwd_url=${cwd_url//\?/%3F}
+    printf '\033]7;file://localhost%s\a' "$cwd_url"
     printf '\033]133;D;%s\a\033]133;A\a' "$status"
 }
 
