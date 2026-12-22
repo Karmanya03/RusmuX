@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Linux, macOS, and Windows">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-2.1.0-blue" alt="Version 2.1.0">
+    <img src="https://img.shields.io/badge/version-2.2.0--dev-orange" alt="Version 2.2.0 development">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 2.1.0 adds a Kitty-style preferences panel for window and terminal options, a built-in cyber-security startup banner, and a security hardening pass. It keeps Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 hyperlinks, font fallback and ligature shaping, a scrollback indicator, paste confirmation, accessibility, and Windows resource controls. It also keeps split panes, a WGPU presentation path with GPU-side framebuffer channel conversion, and a bounded Kitty PNG subset. It remains a CPU-rasterized terminal, and no Kitty performance-parity claim is made: the project has not completed controlled, same-machine benchmarks against Kitty.
+RusmuX 2.2.0 development expands terminal replies and VT coverage on top of 2.1.0's settings, security hardening, Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 links, font fallback and ligature shaping, accessibility, and resource controls. It also keeps split panes, WGPU frame presentation, and the bounded Kitty PNG subset. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
 
 ## What it can do
 
@@ -45,6 +45,7 @@ RusmuX 2.1.0 adds a Kitty-style preferences panel for window and terminal option
 - Display direct PNG images sent through a bounded subset of the Kitty graphics protocol, including chunked transfers, image reuse, and basic deletion.
 - Use the RusmuX logo as the app icon on the window, Linux launcher, and macOS app bundle.
 - Keep PTY output buffering bounded and give useful errors when startup or terminal I/O fails.
+- Reply to common DSR, DA, OSC color, DECRQM, and terminal size queries, including cursor, text grid, cell pixel and terminal pixel reports.
 
 RusmuX is still filling out pane, rendering, and image-protocol support. See [current limits](#known-limits), or the [roadmap](ROADMAP.md) for the parts still to explore.
 
@@ -85,11 +86,11 @@ The last workspace layout is stored separately in `workspace.toml` beside the pr
 
 ### Install a release binary (recommended)
 
-The installer detects Linux/macOS and CPU architecture, downloads the matching **RusmuX 2.1.0 release archive**, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
+The installer detects Linux/macOS and CPU architecture, downloads the matching release archive, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. The v2.2.0 installer is available after its release is published. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
 
 ```sh
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.1.0/scripts/install-release.sh \
+  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.2.0/scripts/install-release.sh \
   -o install-rusmux.sh
 less install-rusmux.sh
 sh install-rusmux.sh
@@ -195,7 +196,7 @@ More detail lives in [ARCHITECTURE.md](ARCHITECTURE.md). The key design choice: 
 
 ## Known limits
 
-RusmuX implements resizable side-by-side two-pane splits and persists their proportions, plus a limited Kitty graphics subset: direct PNG transfers (`f=100`), chunked transfers, basic image reuse/placements, and deletion. File/shared-memory transfers, raw pixel formats, image animation, advanced placement controls, and protocol acknowledgements/queries are not implemented. Sixel/iTerm2 images, nested pane trees, GPU cell/glyph rasterization, and some terminal query replies (such as window pixel-size reports) also remain unsupported. OSC 8 HTTP(S) hyperlinks work with Ctrl/Command-click. Ligature shaping applies to contiguous printable ASCII cells with the same style in the primary font and needs a font that provides ligatures. Windows release packages are not Authenticode-signed. Efficiency mode is opt-in; working-set trimming is manual, affects only inactive direct child shells, and can cause paging delays when they resume. Pausing an output stream applies bounded PTY backpressure and process throttling but does not suspend arbitrary child computation. Some full-screen applications may rely on missing behavior. Keep your regular terminal installed; RusmuX is still learning its letters.
+RusmuX implements resizable side-by-side two-pane splits and persists their proportions, plus a limited Kitty graphics subset: direct PNG transfers (`f=100`), chunked transfers, basic image reuse/placements, and deletion. File/shared-memory transfers, raw pixel formats, image animation, advanced placement controls, and Kitty graphics queries/acknowledgements are not implemented. Sixel/iTerm2 images, nested pane trees, GPU cell/glyph rasterization, and many VT behaviors remain unsupported. Common terminal status, device attribute, OSC color, DEC mode, grid-size, cell-pixel, and terminal-pixel queries are answered, but this is not full VT/ECMA-48 conformance. OSC 8 HTTP(S) hyperlinks work with Ctrl/Command-click. Ligature shaping applies to contiguous printable ASCII cells with the same style in the primary font and needs a font that provides ligatures. Windows release packages are not Authenticode-signed. Linux/macOS interactive use still needs real-machine verification. Efficiency mode is opt-in; working-set trimming is manual, affects only inactive direct child shells, and can cause paging delays when they resume. Pausing an output stream applies bounded PTY backpressure and process throttling but does not suspend arbitrary child computation. Some full-screen applications may rely on missing behavior. Keep your regular terminal installed; RusmuX is still learning its letters.
 
 The hybrid renderer rasterizes terminal cells and glyphs on the CPU, then presents the frame with WGPU when available. Performance improvements and measurement plans are in [ROADMAP.md](ROADMAP.md). Comparisons with Kitty or other terminals should wait for matched workloads on the same hardware.
 

@@ -171,3 +171,88 @@ fn automatic_wrap_places_overflow_on_the_next_row() {
 
     assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "X");
 }
+
+#[test]
+fn erase_character_clears_only_the_requested_range() {
+    let mut parser = parser();
+    parser.process(b"abcdefgh\x1b[1;3H\x1b[3X");
+
+    assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "b");
+    for col in 2..5 {
+        let contents = parser.screen().cell(0, col).unwrap().contents();
+        assert!(contents.is_empty() || contents == " ");
+    }
+    assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "f");
+}
+
+#[test]
+fn insert_and_delete_lines_are_scoped_to_the_scroll_region() {
+    let mut parser =
+        vt100::Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(8).unwrap(), 8);
+    parser.process(b"top\r\nsecond\r\nthird\r\nbottom\x1b[2;3r\x1b[2;1H\x1b[Lnew");
+    assert!(parser.screen().contents().starts_with("top"));
+    assert!(parser.screen().contents().contains("new"));
+    assert!(parser.screen().contents().contains("second"));
+    assert!(parser.screen().contents().contains("bottom"));
+
+    parser.process(b"\x1b[2;1H\x1b[M");
+    assert!(parser.screen().contents().starts_with("top"));
+    assert!(parser.screen().contents().contains("second"));
+    assert!(parser.screen().contents().contains("bottom"));
+}
+
+#[test]
+fn application_cursor_and_mouse_modes_are_exposed_to_input_handling() {
+    let mut parser = parser();
+    parser.process(b"\x1b[?1h\x1b[?1002h\x1b[?1006h");
+
+    assert!(parser.screen().application_cursor());
+    assert_eq!(
+        parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::ButtonMotion
+    );
+    assert_eq!(
+        parser.screen().mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Sgr
+    );
+
+    parser.process(b"\x1b[?1l\x1b[?1002l\x1b[?1006l");
+    assert!(!parser.screen().application_cursor());
+    assert_eq!(
+        parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
+}
+
+#[test]
+fn cursor_visibility_resets_on_show_and_alternate_screen_switches() {
+    let mut parser = parser();
+    parser.process(b"\x1b[?25l\x1b[?1049halt\x1b[?1049l\x1b[?25h");
+
+    assert!(!parser.screen().alternate_screen());
+    assert!(!parser.screen().hide_cursor());
+    let first_cell = parser.screen().cell(0, 0).unwrap().contents();
+    assert!(first_cell.is_empty() || first_cell == " ");
+}
+
+#[test]
+fn every_single_byte_chunk_boundary_matches_whole_stream_parsing() {
+    let input = b"\x1b[2;4Halpha\x1b[?2004h\x1b[38;2;12;34;56mX\x1b[0m\x1b[?2004l";
+    let mut whole = parser();
+    whole.process(input);
+
+    for split in 0..=input.len() {
+        let mut chunked = parser();
+        chunked.process(&input[..split]);
+        chunked.process(&input[split..]);
+        assert_eq!(chunked.screen().contents(), whole.screen().contents());
+        assert_eq!(
+            chunked.screen().cell(1, 3).unwrap().fgcolor(),
+            whole.screen().cell(1, 3).unwrap().fgcolor()
+        );
+        assert_eq!(
+            chunked.screen().bracketed_paste(),
+            whole.screen().bracketed_paste()
+        );
+    }
+}
