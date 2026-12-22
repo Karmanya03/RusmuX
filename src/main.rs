@@ -41,6 +41,7 @@ mod renderer;
 mod settings;
 mod shell;
 mod storage;
+mod terminal_modes;
 mod terminal_queries;
 mod workspace;
 
@@ -323,6 +324,7 @@ struct Terminal {
     output_paused: bool,
     parser_failed: bool,
     query_pending: Vec<u8>,
+    modes: terminal_modes::TerminalModes,
     command_blocks: Arc<Mutex<CommandBlockState>>,
     directory: Arc<Mutex<Option<PathBuf>>>,
     history_path: PathBuf,
@@ -1574,7 +1576,7 @@ fn main() -> Result<()> {
                 if active_changed {
                     app.update_window_title();
                 }
-                if any_changed {
+                if any_changed && !app.active_terminal().modes.synchronized_updates() {
                     app.window.request_redraw();
                 }
             }
@@ -1820,9 +1822,10 @@ fn main() -> Result<()> {
                         }
                         app.window.request_redraw();
                     }
-                    WindowEvent::Focused(false) => {
+                    WindowEvent::Focused(focused) => {
                         app.modifiers = ModifiersState::empty();
                         app.mouse_down = None;
+                        app.send_focus_event(focused);
                     }
                     _ => {}
                 }
@@ -1955,6 +1958,7 @@ fn spawn_shell(
             output_paused: false,
             parser_failed: false,
             query_pending: Vec::new(),
+            modes: terminal_modes::TerminalModes::default(),
             history_path: history_capture.path,
             history_enabled: history_capture.enabled,
             session_history: history_capture.entries,
@@ -2016,6 +2020,8 @@ fn terminal_query_responses(
         ),
         (1003, mouse_mode == vt100::MouseProtocolMode::AnyMotion),
         (1006, mouse_encoding == MouseProtocolEncoding::Sgr),
+        (1004, terminal.modes.focus_reporting()),
+        (2026, terminal.modes.synchronized_updates()),
         (2004, screen.bracketed_paste()),
     ];
     terminal_queries::responses(
@@ -2047,9 +2053,18 @@ fn drain_pane_output(
                     continue;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    terminal.modes.process(&bytes);
                     terminal.parser.process(&bytes);
                     let (row, col) = terminal.parser.screen().cursor_position();
-                    terminal.graphics.feed(&bytes, col, row);
+                    let replies = terminal.graphics.feed(&bytes, col, row);
+                    if !replies.is_empty()
+                        && let Err(err) = terminal
+                            .writer
+                            .write_all(&replies)
+                            .and_then(|_| terminal.writer.flush())
+                    {
+                        eprintln!("rusmux: Kitty graphics protocol reply failed: {err}");
+                    }
                 }));
                 if result.is_err() {
                     terminal.parser_failed = true;
@@ -2184,6 +2199,23 @@ impl App {
             &mut right.terminal
         } else {
             &mut tab.terminal
+        }
+    }
+
+    fn send_focus_event(&mut self, focused: bool) {
+        let terminal = self.active_terminal_mut();
+        if !terminal.modes.focus_reporting()
+            || !*terminal.alive.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            return;
+        }
+        let sequence = if focused {
+            b"\x1b[I".as_slice()
+        } else {
+            b"\x1b[O".as_slice()
+        };
+        if let Err(err) = terminal.writer.write_all(sequence) {
+            eprintln!("rusmux: could not send terminal focus report: {err}");
         }
     }
 
@@ -5566,38 +5598,53 @@ fn draw_kitty_image(
     if image.width == 0 || image.height == 0 {
         return;
     }
+    let source_x = placement.source_x.min(image.width);
+    let source_y = placement.source_y.min(image.height);
+    let source_width = placement
+        .source_width
+        .unwrap_or_else(|| image.width.saturating_sub(source_x))
+        .min(image.width.saturating_sub(source_x));
+    let source_height = placement
+        .source_height
+        .unwrap_or_else(|| image.height.saturating_sub(source_y))
+        .min(image.height.saturating_sub(source_y));
+    if source_width == 0 || source_height == 0 {
+        return;
+    }
     let requested_width = placement.columns.map(|cols| u32::from(cols) * metric.width);
     let requested_height = placement.rows.map(|rows| u32::from(rows) * metric.height);
     let (draw_width, draw_height) = match (requested_width, requested_height) {
         (Some(width), Some(height)) => {
-            let scale = (width as f64 / f64::from(image.width))
-                .min(height as f64 / f64::from(image.height));
+            let scale = (width as f64 / f64::from(source_width))
+                .min(height as f64 / f64::from(source_height));
             (
-                (f64::from(image.width) * scale).round() as u32,
-                (f64::from(image.height) * scale).round() as u32,
+                (f64::from(source_width) * scale).round() as u32,
+                (f64::from(source_height) * scale).round() as u32,
             )
         }
         (Some(width), None) => (
             width,
-            (f64::from(image.height) * f64::from(width) / f64::from(image.width)).round() as u32,
+            (f64::from(source_height) * f64::from(width) / f64::from(source_width)).round() as u32,
         ),
         (None, Some(height)) => (
-            (f64::from(image.width) * f64::from(height) / f64::from(image.height)).round() as u32,
+            (f64::from(source_width) * f64::from(height) / f64::from(source_height)).round() as u32,
             height,
         ),
-        (None, None) => (image.width, image.height),
+        (None, None) => (source_width, source_height),
     };
     if draw_width == 0 || draw_height == 0 || draw_width > 16_384 || draw_height > 16_384 {
         return;
     }
-    let x0 = origin_x + u32::from(placement.col) * metric.width;
-    let y0 = origin_y + u32::from(placement.row) * metric.height;
+    let x0 = origin_x + u32::from(placement.col) * metric.width + u32::from(placement.offset_x);
+    let y0 = origin_y + u32::from(placement.row) * metric.height + u32::from(placement.offset_y);
     let clip_width = pane_width.min(size.width.saturating_sub(x0));
     let clip_height = size.height.saturating_sub(y0);
     for dy in 0..draw_height.min(clip_height) {
-        let source_y = (u64::from(dy) * u64::from(image.height) / u64::from(draw_height)) as u32;
+        let source_y =
+            source_y + (u64::from(dy) * u64::from(source_height) / u64::from(draw_height)) as u32;
         for dx in 0..draw_width.min(clip_width) {
-            let source_x = (u64::from(dx) * u64::from(image.width) / u64::from(draw_width)) as u32;
+            let source_x =
+                source_x + (u64::from(dx) * u64::from(source_width) / u64::from(draw_width)) as u32;
             let source = ((source_y * image.width + source_x) * 4) as usize;
             let color = (u32::from(image.rgba[source]) << 16)
                 | (u32::from(image.rgba[source + 1]) << 8)
