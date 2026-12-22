@@ -33,7 +33,7 @@ RusmuX 2.2.0 development expands terminal replies and VT coverage on top of 2.1.
 - Support xterm mouse reporting (SGR, legacy and UTF-8 encodings; press, release, motion and wheel events) for terminal programs, with `Shift` held to keep local selection. Application cursor keys and DECSCUSR cursor styles (block, bar, underline) are supported too.
 - Open multiple independent PTY tabs in one window, switch with `Ctrl+Tab`, and open separate windows with `Ctrl+Shift+N`.
 - Split a tab into two independently running shell panes with `Ctrl+Shift+D`; drag the divider to resize them, focus either pane with `Alt+Left` / `Alt+Right`, and close the focused pane with `Ctrl+Shift+W`.
-- Restore the last window's tab/split layout and custom tab names at startup; each restored pane starts a fresh shell.
+- Restore the last window's tab/split layout, custom tab names, and shell working directories at startup; each restored pane starts a fresh shell. Working-directory restore uses OSC 7 reports from the shell integrations documented below.
 - Group OSC 133 shell-integration commands with their exit status and duration (`Ctrl+Shift+B` opens recent blocks).
 - Search saved local command/output excerpts (`Ctrl+Shift+H`); local history capture is opt-in in preferences.
 - Customize the window and terminal in the built-in preferences panel (`Ctrl+,`): theme presets (Midnight, Matrix, Cyberpunk, Nord, Catppuccin, Dracula, Paper), font size, window padding, cursor shape, scrollbar visibility, background/foreground/accent colors, window decorations, remembered window size, copy-on-select, scrollback limit, startup banner, high contrast, and local history.
