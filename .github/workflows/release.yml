@@ -63,9 +63,11 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --version 0.5.10 --locked
           cargo cyclonedx --format json --target ${{ matrix.target }}
-          python3 -c 'import json; bom=json.load(open("bom.json", encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"'
+          bom_file="$(find . -maxdepth 1 -type f \( -name 'bom.json' -o -name '*.cdx.json' \) | head -n 1)"
+          test -n "$bom_file"
+          python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
           version="${GITHUB_REF_NAME#v}"
-          mv bom.json "dist/release/rusmux-$version-${{ matrix.target }}.cdx.json"
+          mv "$bom_file" "dist/release/rusmux-$version-${{ matrix.target }}.cdx.json"
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -109,9 +111,11 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --version 0.5.10 --locked
           cargo cyclonedx --format json --target x86_64-unknown-linux-musl
-          python3 -c 'import json; bom=json.load(open("bom.json", encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"'
+          bom_file="$(find . -maxdepth 1 -type f \( -name 'bom.json' -o -name '*.cdx.json' \) | head -n 1)"
+          test -n "$bom_file"
+          python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
           version="${GITHUB_REF_NAME#v}"
-          mv bom.json "dist/release/rusmux-$version-linux-x86_64-musl.cdx.json"
+          mv "$bom_file" "dist/release/rusmux-$version-linux-x86_64-musl.cdx.json"
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -159,12 +163,16 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --version 0.5.10 --locked
           cargo cyclonedx --format json --target x86_64-pc-windows-msvc
-          $bom = Get-Content -Raw -Path bom.json | ConvertFrom-Json
+          $bomFile = Get-ChildItem -Path . -File | Where-Object { $_.Name -eq "bom.json" -or $_.Name -like "*.cdx.json" } | Select-Object -First 1
+          if (-not $bomFile) {
+            throw "cargo-cyclonedx did not create an SBOM file"
+          }
+          $bom = Get-Content -Raw -Path $bomFile.FullName | ConvertFrom-Json
           if ($bom.bomFormat -ne "CycloneDX") {
             throw "Generated file is not a CycloneDX SBOM"
           }
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
-          Move-Item -LiteralPath bom.json -Destination "dist\release\rusmux-$version-windows-x86_64.cdx.json"
+          Move-Item -LiteralPath $bomFile.FullName -Destination "dist\release\rusmux-$version-windows-x86_64.cdx.json"
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
