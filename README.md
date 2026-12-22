@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Linux, macOS, and Windows">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-2.2.0--dev-orange" alt="Version 2.2.0 development">
+    <img src="https://img.shields.io/badge/version-2.2.0-green" alt="Version 2.2.0">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 2.2.0 development expands terminal replies and VT coverage on top of 2.1.0's settings, security hardening, Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 links, font fallback and ligature shaping, accessibility, and resource controls. It also keeps split panes, WGPU frame presentation, and the bounded Kitty PNG subset. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
+RusmuX 2.2.0 expands terminal replies and VT coverage on top of 2.1.0's settings, security hardening, Windows support, workspace restore, scrollback search, command blocks, local session history, OSC 8 links, font fallback and ligature shaping, accessibility, and resource controls. It adds per-pane working-directory restore from OSC 7 shell reports. It also keeps split panes, WGPU frame presentation, and the bounded Kitty PNG subset. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
 
 ## What it can do
 
@@ -88,7 +88,7 @@ The last workspace layout is stored separately in `workspace.toml` beside the pr
 
 ### Install a release binary (recommended)
 
-The installer detects Linux/macOS and CPU architecture, downloads the matching release archive, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. The v2.2.0 installer is available after its release is published. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
+The installer detects Linux/macOS and CPU architecture, downloads the matching release archive, verifies its SHA-256 checksum, installs the app and icons under your home directory, and adds `~/.local/bin` to your shell startup file. It does not need Git or Rust. You need `curl`, `tar`, and `sha256sum` (or macOS `shasum`). On Linux, RusmuX also needs the normal X11/Wayland desktop runtime libraries for your distro. Windows users use the ZIP archive or the per-user setup executable instead.
 
 ```sh
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
