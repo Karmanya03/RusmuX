@@ -66,8 +66,7 @@ jobs:
           bom_file="$(find . -maxdepth 1 -type f \( -name 'bom.json' -o -name '*.cdx.json' \) | head -n 1)"
           test -n "$bom_file"
           python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
-          version="${GITHUB_REF_NAME#v}"
-          mv "$bom_file" "dist/release/rusmux-$version-${{ matrix.target }}.cdx.json"
+          mv "$bom_file" sbom.cdx.json
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -76,11 +75,14 @@ jobs:
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
           subject-path: dist/release/*.tar.gz
-          sbom-path: dist/release/*.cdx.json
+          sbom-path: sbom.cdx.json
       - name: Upload assets to draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 dist/release/*.cdx.json --clobber
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mv sbom.cdx.json "dist/release/rusmux-$version-${{ matrix.target }}.cdx.json"
+          gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 dist/release/*.cdx.json --clobber
 
   build-musl:
     needs: prepare-release
@@ -114,8 +116,7 @@ jobs:
           bom_file="$(find . -maxdepth 1 -type f \( -name 'bom.json' -o -name '*.cdx.json' \) | head -n 1)"
           test -n "$bom_file"
           python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
-          version="${GITHUB_REF_NAME#v}"
-          mv "$bom_file" "dist/release/rusmux-$version-linux-x86_64-musl.cdx.json"
+          mv "$bom_file" sbom.cdx.json
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -124,11 +125,14 @@ jobs:
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
           subject-path: dist/release/*.tar.gz
-          sbom-path: dist/release/*.cdx.json
+          sbom-path: sbom.cdx.json
       - name: Upload musl assets to draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 dist/release/*.cdx.json --clobber
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mv sbom.cdx.json "dist/release/rusmux-$version-linux-x86_64-musl.cdx.json"
+          gh release upload "$GITHUB_REF_NAME" dist/release/*.tar.gz dist/release/*.sha256 dist/release/*.cdx.json --clobber
 
   build-windows:
     needs: prepare-release
@@ -171,8 +175,7 @@ jobs:
           if ($bom.bomFormat -ne "CycloneDX") {
             throw "Generated file is not a CycloneDX SBOM"
           }
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
-          Move-Item -LiteralPath $bomFile.FullName -Destination "dist\release\rusmux-$version-windows-x86_64.cdx.json"
+          Move-Item -LiteralPath $bomFile.FullName -Destination "sbom.cdx.json"
       - name: Attest build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -185,7 +188,7 @@ jobs:
           subject-path: |
             dist/release/*.zip
             dist/release/*-setup.exe
-          sbom-path: dist/release/*.cdx.json
+          sbom-path: sbom.cdx.json
       - name: Upload Windows archive and checksum
         env:
           GH_TOKEN: ${{ github.token }}
@@ -194,6 +197,7 @@ jobs:
           $archive = Join-Path $env:GITHUB_WORKSPACE "dist\release\rusmux-$($env:GITHUB_REF_NAME.TrimStart('v'))-windows-x86_64.zip"
           $sbom = Join-Path $env:GITHUB_WORKSPACE "dist\release\rusmux-$($env:GITHUB_REF_NAME.TrimStart('v'))-windows-x86_64.cdx.json"
           $installer = Join-Path $env:GITHUB_WORKSPACE "dist\release\rusmux-$($env:GITHUB_REF_NAME.TrimStart('v'))-windows-x86_64-setup.exe"
+          Move-Item -LiteralPath "sbom.cdx.json" -Destination $sbom -Force
           gh release upload $env:GITHUB_REF_NAME $archive "${archive}.sha256" $sbom $installer "${installer}.sha256" --clobber
           if ($LASTEXITCODE -ne 0) {
             throw "gh release upload failed with exit code $LASTEXITCODE"
