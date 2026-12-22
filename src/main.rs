@@ -4711,7 +4711,7 @@ impl App {
             if self.render_profile_samples.len() > 120 {
                 self.render_profile_samples.pop_front();
             }
-            if self.render_profile_frames % 120 == 0 {
+            if self.render_profile_frames.is_multiple_of(120) {
                 let mut composition: Vec<Duration> = self
                     .render_profile_samples
                     .iter()
