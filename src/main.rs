@@ -35,6 +35,7 @@ use winit::{
 mod accessibility;
 mod actions;
 mod banner;
+mod fonts;
 mod graphics;
 mod history;
 mod process_controls;
@@ -151,6 +152,7 @@ enum MenuAction {
     Copy,
     Paste,
     Find,
+    ClearScrollback,
     CopyDiagnostics,
     Settings,
     ResourceMonitor,
@@ -239,6 +241,11 @@ const MENU_EDIT: &[MenuItem] = &[
         label: "Find in Scrollback",
         shortcut: "Ctrl+Shift+F",
         action: MenuAction::Find,
+    },
+    MenuItem {
+        label: "Clear Scrollback",
+        shortcut: "Ctrl+Shift+K",
+        action: MenuAction::ClearScrollback,
     },
     MenuItem {
         label: "Copy Diagnostics",
@@ -341,6 +348,7 @@ const SHORTCUT_HELP: &[(&str, &str)] = &[
         "Paste (multi-line asks first)",
     ),
     ("Ctrl+Shift+F  /  Ctrl+Shift+/", "Find in scrollback"),
+    ("Ctrl+Shift+K", "Clear the active pane's scrollback"),
     ("Ctrl+Shift+Up / Down", "Scroll output one line"),
     ("Ctrl+Shift+PageUp / PageDown", "Scroll output one page"),
     (
@@ -355,6 +363,7 @@ const SHORTCUT_HELP: &[(&str, &str)] = &[
     ("Ctrl+Shift+I", "Copy a safe diagnostics snapshot"),
     ("F11  /  Ctrl+Shift+F11", "Toggle fullscreen"),
     ("Ctrl+Shift+=  /  -  /  0", "Font larger / smaller / reset"),
+    ("Ctrl+Wheel", "Zoom the terminal font"),
     ("Ctrl+Shift+R", "Resource monitor (Windows)"),
     ("Ctrl+,", "Preferences"),
     ("F1", "Show this shortcut list"),
@@ -762,6 +771,8 @@ enum GlyphKey {
 struct Terminal {
     parser: vt100::Parser<TerminalCallbacks>,
     links: Arc<Mutex<HyperlinkState>>,
+    bell: Arc<AtomicBool>,
+    bell_pending: bool,
     graphics: graphics::KittyGraphics,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -812,6 +823,8 @@ struct App {
     banner_visible: bool,
     proxy: EventLoopProxy<()>,
     font: Vec<FontFace>,
+    available_fonts: Vec<fonts::FontCandidate>,
+    active_font_name: String,
     scale_context: ScaleContext,
     shape_context: ShapeContext,
     glyph_cache: HashMap<GlyphKey, CachedGlyph>,
@@ -840,6 +853,8 @@ struct App {
     settings_path: PathBuf,
     workspace_path: PathBuf,
     workspace_restore_enabled: bool,
+    workspace_restore_available: bool,
+    bell_until: Option<Instant>,
     history_path: PathBuf,
     history_enabled: Arc<AtomicBool>,
     session_history: Arc<Mutex<history::SessionHistory>>,
@@ -877,6 +892,7 @@ struct App {
 struct TerminalCallbacks {
     title: Mutex<String>,
     links: Arc<Mutex<HyperlinkState>>,
+    bell: Arc<AtomicBool>,
     command_blocks: Arc<Mutex<CommandBlockState>>,
     directory: Arc<Mutex<Option<PathBuf>>>,
     history_path: Option<PathBuf>,
@@ -950,6 +966,7 @@ impl Default for TerminalCallbacks {
         Self {
             title: Mutex::new(String::new()),
             links: Arc::new(Mutex::new(HyperlinkState::default())),
+            bell: Arc::new(AtomicBool::new(false)),
             command_blocks: Arc::new(Mutex::new(CommandBlockState::default())),
             directory: Arc::new(Mutex::new(None)),
             history_path: None,
@@ -960,6 +977,14 @@ impl Default for TerminalCallbacks {
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell.store(true, Ordering::Relaxed);
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell.store(true, Ordering::Relaxed);
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         let decoded = String::from_utf8_lossy(title);
         *self.title.lock().unwrap_or_else(|e| e.into_inner()) = sanitize_window_title(&decoded);
@@ -1614,9 +1639,10 @@ fn cursor_key_bytes(named: &NamedKey, application_cursor: bool) -> Option<&'stat
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingId {
+    Theme,
+    FontFamily,
     FontSize,
     Scrollback,
-    Theme,
     Background,
     Foreground,
     Accent,
@@ -1627,6 +1653,9 @@ enum SettingId {
     RememberWindowSize,
     CopyOnSelect,
     StartupBanner,
+    Bell,
+    RestoreSession,
+    RestoreScrollback,
     HighContrast,
     LocalHistory,
     EfficiencyMode,
@@ -1637,6 +1666,7 @@ impl SettingId {
     fn section(self) -> &'static str {
         match self {
             Self::Theme
+            | Self::FontFamily
             | Self::FontSize
             | Self::WindowPadding
             | Self::CursorShape
@@ -1645,9 +1675,12 @@ impl SettingId {
             | Self::Foreground
             | Self::Accent => "Appearance",
             Self::WindowDecorations | Self::RememberWindowSize | Self::CopyOnSelect => "Window",
-            Self::Scrollback | Self::StartupBanner | Self::HighContrast | Self::LocalHistory => {
-                "Terminal"
-            }
+            Self::Scrollback
+            | Self::Bell
+            | Self::StartupBanner
+            | Self::HighContrast
+            | Self::LocalHistory => "Terminal",
+            Self::RestoreSession | Self::RestoreScrollback => "Session",
             Self::EfficiencyMode | Self::TrimWorkingSets => "Performance",
         }
     }
@@ -1770,7 +1803,8 @@ fn main() -> Result<()> {
     ));
     let history_enabled = Arc::new(AtomicBool::new(settings.local_history_enabled));
     let workspace_path = settings_path.with_file_name("workspace.toml");
-    let workspace_restore_enabled = args.command_args.is_empty();
+    let workspace_restore_available = args.command_args.is_empty();
+    let workspace_restore_enabled = workspace_restore_available && settings.restore_session;
     let saved_workspace = if workspace_restore_enabled {
         match workspace::Workspace::load(&workspace_path) {
             Ok(workspace) => workspace,
@@ -1782,7 +1816,8 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let font = load_font()?;
+    let available_fonts = fonts::discover_fonts();
+    let (font, active_font_name) = load_font(&settings.font_family, &available_fonts)?;
     let metric = measure_cell(&font[0], f32::from(settings.font_size));
     let size = window.inner_size();
     let padding = u32::from(settings.window_padding);
@@ -1810,7 +1845,7 @@ fn main() -> Result<()> {
             },
         };
         let layout = layouts.get(index);
-        let (terminal, output_rx) = match spawn_shell(
+        let (mut terminal, output_rx) = match spawn_shell(
             &command,
             proxy.clone(),
             cols,
@@ -1830,6 +1865,11 @@ fn main() -> Result<()> {
                 break;
             }
         };
+        if settings.restore_scrollback
+            && let Some(snapshot) = layout.and_then(|layout| layout.left_scrollback_bytes())
+        {
+            restore_terminal_snapshot(&mut terminal, &snapshot);
+        }
         tabs.push(TerminalTab {
             terminal,
             output_rx,
@@ -1863,7 +1903,13 @@ fn main() -> Result<()> {
                     entries: session_history.clone(),
                 },
             ) {
-                Ok((terminal, output_rx)) => {
+                Ok((mut terminal, output_rx)) => {
+                    if settings.restore_scrollback
+                        && let Some(snapshot) =
+                            layout.and_then(|layout| layout.right_scrollback_bytes())
+                    {
+                        restore_terminal_snapshot(&mut terminal, &snapshot);
+                    }
                     tabs[index].right = Some(TerminalPane {
                         terminal,
                         output_rx,
@@ -1912,6 +1958,8 @@ fn main() -> Result<()> {
         banner_visible,
         proxy,
         font,
+        available_fonts,
+        active_font_name,
         scale_context: ScaleContext::new(),
         shape_context: ShapeContext::new(),
         glyph_cache: HashMap::new(),
@@ -1940,6 +1988,8 @@ fn main() -> Result<()> {
         settings_path,
         workspace_path,
         workspace_restore_enabled,
+        workspace_restore_available,
+        bell_until: None,
         history_path,
         history_enabled,
         session_history,
@@ -2006,6 +2056,11 @@ fn main() -> Result<()> {
         {
             deadline = Some(deadline.map_or(*until, |current| current.min(*until)));
         }
+        if let Some(until) = app.bell_until
+            && until > Instant::now()
+        {
+            deadline = Some(deadline.map_or(until, |current| current.min(until)));
+        }
         if let Some(deadline) = deadline {
             target.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
@@ -2027,6 +2082,7 @@ fn main() -> Result<()> {
                     any_changed = true;
                 }
                 let (background, foreground, _) = app.settings.colors();
+                let mut bell = false;
                 for (index, tab) in app.tabs.iter_mut().enumerate() {
                     let main_changed = !tab.terminal.output_paused
                         && drain_pane_output(
@@ -2035,6 +2091,7 @@ fn main() -> Result<()> {
                             foreground,
                             background,
                         );
+                    bell |= std::mem::take(&mut tab.terminal.bell_pending);
                     if main_changed {
                         let title = terminal_title(&tab.terminal);
                         if !title.is_empty() {
@@ -2049,6 +2106,7 @@ fn main() -> Result<()> {
                                 foreground,
                                 background,
                             );
+                        bell |= std::mem::take(&mut pane.terminal.bell_pending);
                         if changed {
                             let title = terminal_title(&pane.terminal);
                             if !title.is_empty() {
@@ -2065,6 +2123,9 @@ fn main() -> Result<()> {
                             main_changed
                         };
                 }
+                if bell {
+                    app.ring_bell();
+                }
                 if active_changed {
                     app.update_window_title();
                 }
@@ -2078,22 +2139,7 @@ fn main() -> Result<()> {
                 }
                 match event {
                     WindowEvent::CloseRequested => {
-                        let size = app.window.inner_size();
-                        app.remember_window_size(size);
-                        app.save_settings();
-                        app.save_workspace();
-                        for tab in &mut app.tabs {
-                            *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
-                            let _ = tab.terminal.child_killer.kill();
-                            if let Some(right) = tab.right.as_mut() {
-                                *right
-                                    .terminal
-                                    .alive
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = false;
-                                let _ = right.terminal.child_killer.kill();
-                            }
-                        }
+                        app.shutdown();
                         target.exit();
                     }
                     WindowEvent::Resized(size) => {
@@ -2131,12 +2177,39 @@ fn main() -> Result<()> {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
                             winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as i32,
                         };
+                        if amount != 0 && (app.modifiers.control_key() || app.modifiers.super_key())
+                        {
+                            let next = if amount > 0 {
+                                app.settings.font_size.saturating_add(1)
+                            } else {
+                                app.settings.font_size.saturating_sub(1)
+                            };
+                            app.set_font_size(next);
+                            return;
+                        }
                         if amount != 0 {
                             app.mouse_cell =
                                 app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
                             let notches = (amount.unsigned_abs() as usize / 3).max(1);
                             if app.report_mouse_wheel(amount > 0, notches) {
                                 return;
+                            }
+                            if !app.modifiers.shift_key()
+                                && app.active_terminal().parser.screen().alternate_screen()
+                            {
+                                let key = if amount > 0 {
+                                    NamedKey::ArrowUp
+                                } else {
+                                    NamedKey::ArrowDown
+                                };
+                                let application_cursor =
+                                    app.active_terminal().parser.screen().application_cursor();
+                                if let Some(sequence) = cursor_key_bytes(&key, application_cursor) {
+                                    for _ in 0..notches.clamp(1, 5) {
+                                        app.write_input(sequence);
+                                    }
+                                    return;
+                                }
                             }
                         }
                         let terminal = app.active_terminal();
@@ -2229,6 +2302,38 @@ fn main() -> Result<()> {
                             app.banner_visible = false;
                             app.window.request_redraw();
                             return;
+                        }
+                        if state == ElementState::Pressed
+                            && button == winit::event::MouseButton::Middle
+                        {
+                            let size = app.window.inner_size();
+                            let x = app.cursor_position.0.max(0.0) as u32;
+                            let y = app.cursor_position.1.max(0.0) as u32;
+                            if (MENU_BAR_HEIGHT..TAB_BAR_HEIGHT).contains(&y) {
+                                let bar = app.top_bar(size.width);
+                                let visible_start = app.first_visible_tab(size.width);
+                                let visible = app
+                                    .tabs
+                                    .len()
+                                    .saturating_sub(visible_start)
+                                    .min(bar.capacity);
+                                let tab_area = Rect::new(
+                                    bar.tabs_x,
+                                    MENU_BAR_HEIGHT,
+                                    (visible as u32).saturating_mul(bar.tab_width),
+                                    TAB_ROW_HEIGHT,
+                                );
+                                if tab_area.contains(x, y) {
+                                    let relative_x = x - bar.tabs_x;
+                                    let index = (visible_start
+                                        + (relative_x / bar.tab_width.max(1)) as usize)
+                                        .min(app.tabs.len() - 1);
+                                    app.activate_tab(index);
+                                    app.close_active_tab();
+                                    app.window.request_redraw();
+                                }
+                                return;
+                            }
                         }
                         let Some(code) = (match button {
                             winit::event::MouseButton::Left => Some(0u8),
@@ -2423,6 +2528,10 @@ fn main() -> Result<()> {
                     app.notice = None;
                     app.window.request_redraw();
                 }
+                if app.bell_until.is_some_and(|until| Instant::now() >= until) {
+                    app.bell_until = None;
+                    app.window.request_redraw();
+                }
                 if app.resource_panel_open
                     && app
                         .resource_sampled_at
@@ -2517,13 +2626,18 @@ fn spawn_shell(
             *wait_alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
         })
         .context("starting shell watcher")?;
+    let initial_directory = working_directory
+        .filter(|path| path.is_dir())
+        .map(Path::to_path_buf);
     let callbacks = TerminalCallbacks {
+        directory: Arc::new(Mutex::new(initial_directory)),
         history_path: Some(history_capture.path.clone()),
         history_enabled: history_capture.enabled.clone(),
         session_history: history_capture.entries.clone(),
         ..TerminalCallbacks::default()
     };
     let links = callbacks.links.clone();
+    let bell = callbacks.bell.clone();
     let command_blocks = callbacks.command_blocks.clone();
     let directory = callbacks.directory.clone();
     let parser = vt100::Parser::new_with_callbacks(
@@ -2536,6 +2650,8 @@ fn spawn_shell(
         Terminal {
             parser,
             links,
+            bell,
+            bell_pending: false,
             command_blocks,
             directory,
             graphics: graphics::KittyGraphics::default(),
@@ -2668,6 +2784,7 @@ fn drain_pane_output(
                         TerminalCallbacks {
                             title: Mutex::new(String::new()),
                             links: terminal.links.clone(),
+                            bell: terminal.bell.clone(),
                             command_blocks: terminal.command_blocks.clone(),
                             directory: terminal.directory.clone(),
                             history_path: Some(terminal.history_path.clone()),
@@ -2698,12 +2815,143 @@ fn drain_pane_output(
                         eprintln!("rusmux: PTY query response failed: {err}");
                     }
                 }
+                if terminal.bell.swap(false, Ordering::Relaxed) {
+                    terminal.bell_pending = true;
+                }
                 changed = true;
             }
             Err(_) => break,
         }
     }
     changed
+}
+
+fn restore_terminal_snapshot(terminal: &mut Terminal, snapshot: &[u8]) {
+    if snapshot.is_empty() || terminal.parser_failed {
+        return;
+    }
+    terminal.parser.process(snapshot);
+    terminal.parser.process(b"\r\n");
+    terminal.scroll = 0;
+}
+
+fn sanitize_snapshot_line(line: &str) -> String {
+    line.chars()
+        .filter(|ch| {
+            (!ch.is_control() || *ch == '\t')
+                && !matches!(
+                    *ch as u32,
+                    0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+                )
+        })
+        .collect::<String>()
+        .trim_end_matches([' ', '\t'])
+        .to_owned()
+}
+
+/// Capture a bounded plain-text tail of a pane's scrollback and visible screen.
+/// Plain text keeps restoration safe (no escape sequences) and cheap.
+fn terminal_scrollback_snapshot(
+    terminal: &mut Terminal,
+    max_bytes: usize,
+) -> Option<(String, usize)> {
+    if terminal.parser_failed || max_bytes == 0 {
+        return None;
+    }
+    scrollback_snapshot_from_parser(&mut terminal.parser, max_bytes)
+}
+
+fn scrollback_snapshot_from_parser(
+    parser: &mut vt100::Parser<TerminalCallbacks>,
+    max_bytes: usize,
+) -> Option<(String, usize)> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let screen = parser.screen_mut();
+    if screen.alternate_screen() {
+        return None;
+    }
+    let old_offset = screen.scrollback();
+    let scrollback_len = screen.scrollback_len();
+    let rows = usize::from(screen.size().0.get());
+    let cols = screen.size().1.get();
+    if rows == 0 || cols == 0 {
+        screen.set_scrollback(old_offset);
+        return None;
+    }
+    const MAX_SNAPSHOT_LINES: usize = 512;
+    let want_lines = scrollback_len.saturating_add(rows).min(MAX_SNAPSHOT_LINES);
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    if want_lines <= rows {
+        screen.set_scrollback(0);
+        let skip = rows - want_lines;
+        chunks.push(screen.rows(0, cols).skip(skip).collect());
+    } else {
+        screen.set_scrollback(0);
+        chunks.push(screen.rows(0, cols).collect());
+        let mut remaining_extra = want_lines - rows;
+        let mut consumed_scrollback = 0usize;
+        while remaining_extra > 0 {
+            if remaining_extra >= rows {
+                let offset = consumed_scrollback + rows;
+                screen.set_scrollback(offset);
+                consumed_scrollback += rows;
+                remaining_extra -= rows;
+                chunks.push(screen.rows(0, cols).collect());
+            } else {
+                let offset = consumed_scrollback + remaining_extra;
+                screen.set_scrollback(offset);
+                chunks.push(screen.rows(0, cols).take(remaining_extra).collect());
+                remaining_extra = 0;
+            }
+        }
+    }
+    screen.set_scrollback(old_offset);
+
+    chunks.reverse();
+    let mut lines: Vec<String> = chunks
+        .into_iter()
+        .flatten()
+        .map(|line| sanitize_snapshot_line(&line))
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let extra = line.len() + usize::from(!kept_rev.is_empty());
+        if used.saturating_add(extra) > max_bytes {
+            if kept_rev.is_empty() {
+                let mut start = line.len().saturating_sub(max_bytes);
+                while start < line.len() && !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                let suffix = &line[start..];
+                if !suffix.is_empty() {
+                    kept_rev.push(suffix);
+                }
+            }
+            break;
+        }
+        used += extra;
+        kept_rev.push(line);
+    }
+    if kept_rev.is_empty() {
+        return None;
+    }
+    kept_rev.reverse();
+    let text = kept_rev.join("\n");
+    let raw_len = text.len();
+    if raw_len == 0 {
+        return None;
+    }
+    let encoded = workspace::encode_scrollback(text.as_bytes()).ok()?;
+    Some((encoded, raw_len))
 }
 
 fn terminal_title(terminal: &Terminal) -> String {
@@ -2842,6 +3090,106 @@ impl App {
         self.set_notice(format!("Font size: {size} pt"));
     }
 
+    fn apply_font_family(&mut self, family: &str) -> Result<()> {
+        let (font, active_font_name) = load_font(family, &self.available_fonts)?;
+        self.font = font;
+        self.active_font_name = active_font_name;
+        self.metric = measure_cell(&self.font[0], f32::from(self.settings.font_size));
+        self.glyph_cache.clear();
+        let window_size = self.window.inner_size();
+        self.resize(window_size);
+        Ok(())
+    }
+
+    fn cycle_font_family(&mut self, direction: i8) {
+        let mut choices: Vec<String> = Vec::with_capacity(self.available_fonts.len() + 1);
+        choices.push("auto".into());
+        choices.extend(
+            self.available_fonts
+                .iter()
+                .map(|candidate| candidate.name.to_owned()),
+        );
+        let current = choices
+            .iter()
+            .position(|choice| *choice == self.settings.font_family)
+            .unwrap_or(0) as i32;
+        let next = (current + i32::from(direction)).rem_euclid(choices.len() as i32) as usize;
+        let old = self.settings.font_family.clone();
+        let selected = choices[next].clone();
+        self.settings.font_family = selected.clone();
+        match self.apply_font_family(&selected) {
+            Ok(()) => {
+                self.save_settings();
+                let label = if selected == "auto" {
+                    format!("Auto ({})", self.active_font_name)
+                } else {
+                    self.active_font_name.clone()
+                };
+                self.set_notice(format!("Font: {label}"));
+            }
+            Err(err) => {
+                eprintln!("rusmux: could not load selected font: {err:#}");
+                self.settings.font_family = old.clone();
+                if let Err(restore_err) = self.apply_font_family(&old) {
+                    eprintln!("rusmux: could not restore previous font: {restore_err:#}");
+                }
+                self.set_notice("Could not load the selected font");
+            }
+        }
+    }
+
+    fn clear_scrollback(&mut self) {
+        let terminal = self.active_terminal_mut();
+        terminal.parser.screen_mut().clear_scrollback();
+        terminal.scroll = 0;
+        {
+            let mut links = terminal.links.lock().unwrap_or_else(|e| e.into_inner());
+            links.line_offset = 0;
+            links.active = None;
+            links.spans.clear();
+        }
+        {
+            let mut blocks = terminal
+                .command_blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            blocks.line_offset = 0;
+            blocks.blocks.clear();
+            blocks.active = None;
+            blocks.command_start = None;
+        }
+        self.search_match_row = None;
+        self.set_notice("Scrollback cleared");
+    }
+
+    fn ring_bell(&mut self) {
+        if !self.settings.bell_enabled {
+            return;
+        }
+        self.bell_until = Some(Instant::now() + Duration::from_millis(280));
+        self.window.request_redraw();
+    }
+
+    fn shutdown(&mut self) {
+        let size = self.window.inner_size();
+        self.remember_window_size(size);
+        self.save_settings();
+        self.save_workspace();
+        for tab in &mut self.tabs {
+            *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = tab.terminal.child_killer.kill();
+            if let Some(right) = tab.right.as_mut() {
+                *right
+                    .terminal
+                    .alive
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
+                let _ = right.terminal.child_killer.kill();
+            }
+        }
+        self.should_exit = true;
+    }
+
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
         if self.fullscreen {
@@ -2870,7 +3218,7 @@ impl App {
             .map(|tab| if tab.right.is_some() { 2 } else { 1 })
             .sum();
         let snapshot = format!(
-            "RusmuX diagnostics\nversion: {}\nplatform: {}/{}\nshell: {}\nrenderer: {}\ntabs: {} (panes: {})\nactive: {} ({})\ntheme: {}\nfont_size: {} pt\nlocal_history: {}\ninput_locked: {}\nworkspace_restore: {}",
+            "RusmuX diagnostics\nversion: {}\nplatform: {}/{}\nshell: {}\nrenderer: {}\ntabs: {} (panes: {})\nactive: {} ({})\ntheme: {}\nfont: {}\nfont_size: {} pt\nlocal_history: {}\ninput_locked: {}\nworkspace_restore: {}\nscrollback_restore: {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -2885,6 +3233,7 @@ impl App {
                 "left pane"
             },
             self.settings.theme_name(),
+            self.active_font_name,
             self.settings.font_size,
             if self.settings.local_history_enabled {
                 "on"
@@ -2896,6 +3245,11 @@ impl App {
                 "enabled"
             } else {
                 "disabled"
+            },
+            if self.settings.restore_scrollback {
+                "on"
+            } else {
+                "off"
             },
         );
         match self.clipboard.as_mut().map(|clip| clip.set_text(snapshot)) {
@@ -3021,7 +3375,7 @@ impl App {
                     eprintln!("rusmux: could not open window: {err:#}");
                 }
             }
-            MenuAction::Quit => self.should_exit = true,
+            MenuAction::Quit => self.shutdown(),
             MenuAction::SplitPane => {
                 if let Err(err) = self.split_active_tab() {
                     eprintln!("rusmux: could not split tab: {err:#}");
@@ -3047,6 +3401,7 @@ impl App {
                 self.search_match_row = None;
                 self.search_performed = false;
             }
+            MenuAction::ClearScrollback => self.clear_scrollback(),
             MenuAction::CopyDiagnostics => self.copy_diagnostics_snapshot(),
             MenuAction::Settings => self.settings_open = true,
             MenuAction::ResourceMonitor => {
@@ -3205,6 +3560,7 @@ impl App {
             .clone()
             .or_else(|| program.as_deref().map(shell::short_name))
             .unwrap_or_else(|| self.default_tab_title.clone());
+        let working_directory = terminal_directory(self.active_terminal());
         let command = Args {
             shell: program.or_else(|| self.default_shell.clone()),
             command_args: args,
@@ -3215,7 +3571,7 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
-            None,
+            working_directory.as_deref(),
             HistoryCapture {
                 path: self.history_path.clone(),
                 enabled: self.history_enabled.clone(),
@@ -3258,19 +3614,7 @@ impl App {
             return;
         }
         if self.tabs.len() == 1 {
-            let tab = &mut self.tabs[self.active_tab];
-            *tab.terminal.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
-            let _ = tab.terminal.child_killer.kill();
-            if let Some(right) = tab.right.as_mut() {
-                *right
-                    .terminal
-                    .alive
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = false;
-                let _ = right.terminal.child_killer.kill();
-            }
-            self.save_workspace();
-            self.should_exit = true;
+            self.shutdown();
             return;
         }
         let mut tab = self.tabs.remove(self.active_tab);
@@ -3308,6 +3652,7 @@ impl App {
             self.padding(),
             self.settings.show_scrollbar,
         );
+        let working_directory = terminal_directory(self.active_terminal());
         let command = Args {
             shell: self.default_shell.clone(),
             command_args: Vec::new(),
@@ -3318,7 +3663,7 @@ impl App {
             cols,
             rows,
             self.settings.scrollback,
-            None,
+            working_directory.as_deref(),
             HistoryCapture {
                 path: self.history_path.clone(),
                 enabled: self.history_enabled.clone(),
@@ -3334,11 +3679,9 @@ impl App {
         self.active_right_pane = true;
         self.selection_start = None;
         self.selection_end = None;
-        self.resize(size);
-        self.save_workspace();
         self.selecting = false;
-        self.apply_efficiency_policy();
         self.resize(size);
+        self.apply_efficiency_policy();
         self.save_workspace();
         self.window.request_redraw();
         Ok(())
@@ -3410,25 +3753,53 @@ impl App {
         }
     }
 
-    fn save_workspace(&self) {
+    fn save_workspace(&mut self) {
         if !self.workspace_restore_enabled {
             return;
         }
+        let restore_scrollback = self.settings.restore_scrollback;
+        let mut remaining_scrollback = workspace::MAX_TOTAL_SCROLLBACK_BYTES;
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for tab in &mut self.tabs {
+            let left_scrollback = if restore_scrollback {
+                let budget = remaining_scrollback.min(workspace::MAX_SCROLLBACK_SNAPSHOT_BYTES);
+                match terminal_scrollback_snapshot(&mut tab.terminal, budget) {
+                    Some((encoded, used)) => {
+                        remaining_scrollback = remaining_scrollback.saturating_sub(used);
+                        Some(encoded)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let right_scrollback = if restore_scrollback && let Some(right) = &mut tab.right {
+                let budget = remaining_scrollback.min(workspace::MAX_SCROLLBACK_SNAPSHOT_BYTES);
+                match terminal_scrollback_snapshot(&mut right.terminal, budget) {
+                    Some((encoded, used)) => {
+                        remaining_scrollback = remaining_scrollback.saturating_sub(used);
+                        Some(encoded)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            tabs.push(workspace::WorkspaceTab {
+                custom_title: tab.custom_title.clone(),
+                split: tab.right.is_some(),
+                split_ratio: tab.split_ratio,
+                left_directory: terminal_directory(&tab.terminal),
+                right_directory: tab
+                    .right
+                    .as_ref()
+                    .and_then(|pane| terminal_directory(&pane.terminal)),
+                left_scrollback,
+                right_scrollback,
+            });
+        }
         let workspace = workspace::Workspace {
-            tabs: self
-                .tabs
-                .iter()
-                .map(|tab| workspace::WorkspaceTab {
-                    custom_title: tab.custom_title.clone(),
-                    split: tab.right.is_some(),
-                    split_ratio: tab.split_ratio,
-                    left_directory: terminal_directory(&tab.terminal),
-                    right_directory: tab
-                        .right
-                        .as_ref()
-                        .and_then(|pane| terminal_directory(&pane.terminal)),
-                })
-                .collect(),
+            tabs,
             active_tab: self.active_tab,
             active_right_pane: self.active_right_pane,
         };
@@ -3508,7 +3879,15 @@ impl App {
                 self.search_match_row = None;
                 self.search_performed = false;
             }
-            Key::Named(NamedKey::Enter) => self.search_next_match(),
+            Key::Named(NamedKey::Enter) => {
+                if self.modifiers.shift_key() {
+                    self.search_step_match(-1);
+                } else {
+                    self.search_step_match(1);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => self.search_step_match(-1),
+            Key::Named(NamedKey::ArrowDown) => self.search_step_match(1),
             Key::Named(NamedKey::Backspace) => {
                 if let Some(query) = &mut self.search_query {
                     query.pop();
@@ -3625,13 +4004,16 @@ impl App {
         self.window.request_redraw();
     }
 
-    fn search_next_match(&mut self) {
+    fn search_step_match(&mut self, direction: i32) {
         let query = self.search_query.clone().unwrap_or_default();
         if query.is_empty() {
             self.search_matches.clear();
             self.search_match_row = None;
             self.search_performed = true;
             return;
+        }
+        if !self.search_performed {
+            self.search_selection = 0;
         }
         self.search_matches = find_terminal_matches(self.active_terminal_mut(), &query);
         self.search_performed = true;
@@ -3640,9 +4022,17 @@ impl App {
             self.search_match_row = None;
             return;
         }
-        self.search_selection %= self.search_matches.len();
-        let target_row = self.search_matches[self.search_selection];
-        self.search_selection = (self.search_selection + 1) % self.search_matches.len();
+        let len = self.search_matches.len();
+        let index = if direction >= 0 {
+            let index = self.search_selection % len;
+            self.search_selection = (index + 1) % len;
+            index
+        } else {
+            let index = (self.search_selection + len - 1) % len;
+            self.search_selection = index;
+            index
+        };
+        let target_row = self.search_matches[index];
         self.search_match_row = Some(target_row);
 
         let terminal = self.active_terminal_mut();
@@ -3736,6 +4126,15 @@ impl App {
                 format!("< {} >", self.settings.theme_name()),
             ),
             (
+                SettingId::FontFamily,
+                "Font",
+                if self.settings.font_family == "auto" {
+                    format!("< Auto: {} >", self.active_font_name)
+                } else {
+                    format!("< {} >", self.active_font_name)
+                },
+            ),
+            (
                 SettingId::FontSize,
                 "Font size",
                 format!("< {} pt >", self.settings.font_size),
@@ -3806,6 +4205,7 @@ impl App {
                 "Scrollback",
                 format!("< {} lines >", self.settings.scrollback),
             ),
+            (SettingId::Bell, "Bell", on_off(self.settings.bell_enabled)),
             (
                 SettingId::StartupBanner,
                 "Startup banner",
@@ -3829,6 +4229,16 @@ impl App {
                 SettingId::LocalHistory,
                 "Local history",
                 on_off(self.settings.local_history_enabled),
+            ),
+            (
+                SettingId::RestoreSession,
+                "Restore session",
+                on_off(self.settings.restore_session),
+            ),
+            (
+                SettingId::RestoreScrollback,
+                "Restore scrollback",
+                on_off(self.settings.restore_scrollback),
             ),
         ];
         if cfg!(windows) {
@@ -3891,6 +4301,10 @@ impl App {
             return;
         };
         match setting {
+            SettingId::FontFamily => {
+                self.cycle_font_family(direction);
+                return;
+            }
             SettingId::FontSize => {
                 self.settings.font_size = self
                     .settings
@@ -3970,6 +4384,22 @@ impl App {
                 self.settings.local_history_enabled = !self.settings.local_history_enabled;
                 self.history_enabled
                     .store(self.settings.local_history_enabled, Ordering::Relaxed);
+            }
+            SettingId::Bell => {
+                self.settings.bell_enabled = !self.settings.bell_enabled;
+            }
+            SettingId::RestoreSession => {
+                self.settings.restore_session = !self.settings.restore_session;
+                if self.workspace_restore_available {
+                    self.workspace_restore_enabled = self.settings.restore_session;
+                }
+                if self.workspace_restore_enabled {
+                    self.save_workspace();
+                }
+            }
+            SettingId::RestoreScrollback => {
+                self.settings.restore_scrollback = !self.settings.restore_scrollback;
+                self.save_workspace();
             }
             SettingId::EfficiencyMode => {
                 self.settings.efficiency_mode = !self.settings.efficiency_mode;
@@ -4479,6 +4909,10 @@ impl App {
                 Key::Character(c) if c.eq_ignore_ascii_case("b") => {
                     self.command_blocks_open = true;
                     self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("k") => {
+                    self.clear_scrollback();
                     return;
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("h") => {
@@ -5125,6 +5559,49 @@ impl App {
                     padding,
                 );
             }
+        }
+        if self.bell_until.is_some_and(|until| Instant::now() < until) {
+            let bell_color = if effective_high_contrast(
+                self.settings.high_contrast,
+                self.system_high_contrast,
+            ) {
+                0x00FF_FF00
+            } else {
+                0x00FF_D166
+            };
+            let top = TAB_BAR_HEIGHT;
+            let h = size.height.saturating_sub(TAB_BAR_HEIGHT);
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                0,
+                top,
+                size.width,
+                3,
+                bell_color,
+            );
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                0,
+                size.height.saturating_sub(3),
+                size.width,
+                3,
+                bell_color,
+            );
+            fill_rect(buffer, size.width, size.height, 0, top, 3, h, bell_color);
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                size.width.saturating_sub(3),
+                top,
+                3,
+                h,
+                bell_color,
+            );
         }
         macro_rules! ui_rect {
             ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr) => {
@@ -5897,7 +6374,7 @@ impl App {
             } else if self.search_matches.is_empty() {
                 "No matches"
             } else {
-                "Enter next match   Esc close"
+                "Enter next · Shift+Enter previous"
             };
             let status = if !self.search_matches.is_empty() {
                 let count = if self.search_matches.len() == MAX_SEARCH_MATCHES {
@@ -5929,7 +6406,7 @@ impl App {
                 rect.x + 18,
                 rect.bottom().saturating_sub(ui_metric.height + 14),
                 &fit_text(
-                    "Enter search/next   Esc close",
+                    "Enter next · Shift+Enter/Up previous · Down next · Esc close",
                     rect.w.saturating_sub(36),
                     ui_metric
                 ),
@@ -7296,16 +7773,41 @@ fn draw_text(
     }
 }
 
-fn load_font() -> Result<Vec<FontFace>> {
+fn load_font(
+    font_family: &str,
+    available: &[fonts::FontCandidate],
+) -> Result<(Vec<FontFace>, String)> {
     let mut candidates = Vec::new();
+    let mut resolved_name = String::from("System fallback");
     if let Some(path) = std::env::var_os("RUSMUX_FONT").map(PathBuf::from) {
-        candidates.push((
-            path.clone(),
-            Some(
-                load_font_file(&path)
-                    .with_context(|| format!("loading RUSMUX_FONT at {}", path.display()))?,
-            ),
-        ));
+        let face = load_font_file(&path)
+            .with_context(|| format!("loading RUSMUX_FONT at {}", path.display()))?;
+        resolved_name = "Custom (RUSMUX_FONT)".into();
+        candidates.push((path, Some(face)));
+    } else {
+        let selected = if font_family == "auto" {
+            None
+        } else {
+            fonts::candidate_named(available, font_family)
+        };
+        let chosen = selected.or_else(|| fonts::default_candidate(available));
+        let mut excluded_path = None;
+        if let Some(candidate) = chosen {
+            match load_font_file(&candidate.path) {
+                Ok(face) => {
+                    resolved_name = candidate.name.to_owned();
+                    excluded_path = Some(candidate.path.clone());
+                    candidates.push((candidate.path.clone(), Some(face)));
+                }
+                Err(err) => {
+                    eprintln!("rusmux: preferred font {} ignored: {err:#}", candidate.name);
+                    excluded_path = Some(candidate.path.clone());
+                }
+            }
+        }
+        for candidate in fonts::fallback_candidates(available, excluded_path.as_deref(), 3) {
+            candidates.push((candidate.path.clone(), None));
+        }
     }
     #[cfg(windows)]
     let fallback_paths = {
@@ -7314,8 +7816,8 @@ fn load_font() -> Result<Vec<FontFace>> {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let fonts = windows_dir.join("Fonts");
         vec![
-            fonts.join("CascadiaCode.ttf"),
             fonts.join("CascadiaMono.ttf"),
+            fonts.join("CascadiaCode.ttf"),
             fonts.join("consola.ttf"),
             fonts.join("lucon.ttf"),
             fonts.join("segoeui.ttf"),
@@ -7326,6 +7828,7 @@ fn load_font() -> Result<Vec<FontFace>> {
     let fallback_paths = vec![
         PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
         PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
         PathBuf::from("/Library/Fonts/Menlo.ttc"),
         PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
@@ -7338,9 +7841,13 @@ fn load_font() -> Result<Vec<FontFace>> {
 
     let mut fonts = Vec::new();
     let mut total_bytes = 0usize;
+    let mut seen_paths = std::collections::HashSet::new();
     for (path, preloaded) in candidates {
         if fonts.len() >= MAX_FONT_CHAIN_FACES {
             break;
+        }
+        if !seen_paths.insert(path.clone()) {
+            continue;
         }
         let font = match preloaded {
             Some(font) => font,
@@ -7356,6 +7863,12 @@ fn load_font() -> Result<Vec<FontFace>> {
             },
             None => continue,
         };
+        if fonts.is_empty()
+            && resolved_name == "System fallback"
+            && let Some(candidate) = available.iter().find(|candidate| candidate.path == path)
+        {
+            resolved_name = candidate.name.to_owned();
+        }
         let font_bytes = font.bytes.len();
         if total_bytes.saturating_add(font_bytes) > MAX_FONT_CHAIN_BYTES {
             break;
@@ -7366,7 +7879,7 @@ fn load_font() -> Result<Vec<FontFace>> {
     if fonts.is_empty() {
         bail!("no usable font found; set RUSMUX_FONT to a .ttf/.otf font file");
     }
-    Ok(fonts)
+    Ok((fonts, resolved_name))
 }
 
 fn load_font_file(path: &std::path::Path) -> Result<FontFace> {
@@ -7618,9 +8131,10 @@ mod security_tests {
         concise_tab_title, cursor_key_bytes, cursor_style_kind, effective_high_contrast,
         encode_mouse_event, find_screen_matches, fit_text, grid_size, hyperlink_contains,
         is_multiline_paste, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
-        sanitize_paste_text, sanitize_window_title, scrollbar_thumb_position, settings,
-        should_throttle_child, should_trim_working_set, top_bar_layout, unique_tab_names,
-        validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
+        sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
+        scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
+        should_trim_working_set, top_bar_layout, unique_tab_names, validate_hyperlink_uri,
+        visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
@@ -7850,6 +8364,99 @@ mod security_tests {
         assert_eq!(oldest.0, 0);
         assert_eq!(newest.0 + newest.1, 120);
         assert_eq!(scrollbar_thumb_position(0, 0, 24, 120), None);
+    }
+
+    #[test]
+    fn sustained_output_stream_keeps_scrollback_and_snapshots_bounded() {
+        use std::sync::atomic::Ordering;
+
+        let callbacks = TerminalCallbacks::default();
+        let bell = callbacks.bell.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(24).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            10_000,
+            callbacks,
+        );
+        for index in 0..20_000 {
+            let line = format!(
+                "\x1b[38;2;{};{};{}mline {index} café 日本語 \x1b[0m\r\n",
+                index % 255,
+                (index * 3) % 255,
+                (index * 7) % 255
+            );
+            parser.process(line.as_bytes());
+        }
+        assert!(parser.screen().scrollback_len() <= 10_000);
+        parser.process(b"\x07");
+        assert!(bell.swap(false, Ordering::Relaxed));
+        let (encoded, used) = scrollback_snapshot_from_parser(&mut parser, 32 * 1024).unwrap();
+        assert!(used <= 32 * 1024);
+        assert!(encoded.len() <= 44 * 1024);
+        let decoded =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD_NO_PAD, &encoded)
+                .unwrap();
+        assert!(String::from_utf8(decoded).unwrap().lines().count() <= 512);
+    }
+
+    #[test]
+    fn terminal_bell_callbacks_are_tracked_for_bel_and_visual_bell() {
+        use std::sync::atomic::Ordering;
+
+        let callbacks = TerminalCallbacks::default();
+        let bell = callbacks.bell.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU16::new(20).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(b"hello\x07");
+        assert!(bell.swap(false, Ordering::Relaxed));
+        assert!(!bell.load(Ordering::Relaxed));
+        parser.process(b"\x1bg");
+        assert!(bell.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn scrollback_snapshots_keep_a_bounded_safe_tail_and_restore_cleanly() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(24).unwrap(),
+            16,
+            TerminalCallbacks::default(),
+        );
+        for index in 1..=8 {
+            parser.process(format!("line-{index}\x1b[31m red\x1b[0m\r\n").as_bytes());
+        }
+        let (encoded, used) = scrollback_snapshot_from_parser(&mut parser, 128).unwrap();
+        assert!(used <= 128);
+        let decoded = String::from_utf8(STANDARD_NO_PAD.decode(encoded).unwrap()).unwrap();
+        assert!(decoded.contains("line-8"));
+        assert!(!decoded.contains('\x1b'));
+        assert!(!decoded.contains('\u{202e}'));
+        assert!(decoded.len() <= 128);
+        assert!(decoded.lines().count() <= 19);
+
+        let mut restored = vt100::Parser::new(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(24).unwrap(),
+            16,
+        );
+        restored.process(decoded.as_bytes());
+        restored.process(b"\r\n");
+        assert!(restored.screen().contents().contains("line-8"));
+        assert!(scrollback_snapshot_from_parser(&mut parser, 0).is_none());
+    }
+
+    #[test]
+    fn snapshot_lines_drop_controls_and_bidi_overrides() {
+        assert_eq!(
+            sanitize_snapshot_line("safe\u{1b}[31m\u{202e}text  \t"),
+            "safe[31mtext"
+        );
     }
 
     #[test]

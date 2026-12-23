@@ -1,4 +1,4 @@
-use crate::storage;
+use crate::{fonts, storage};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -86,6 +86,7 @@ impl CursorShape {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub font_family: String,
     pub font_size: u8,
     pub scrollback: usize,
     pub background: String,
@@ -103,11 +104,15 @@ pub struct Settings {
     pub show_scrollbar: bool,
     pub copy_on_select: bool,
     pub startup_banner: bool,
+    pub bell_enabled: bool,
+    pub restore_session: bool,
+    pub restore_scrollback: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            font_family: "auto".into(),
             font_size: 15,
             scrollback: 10_000,
             background: "#101118".into(),
@@ -125,6 +130,9 @@ impl Default for Settings {
             show_scrollbar: true,
             copy_on_select: false,
             startup_banner: true,
+            bell_enabled: true,
+            restore_session: true,
+            restore_scrollback: false,
         }
     }
 }
@@ -148,6 +156,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !fonts::is_known_font_name(&self.font_family) {
+            bail!("font_family must be \"auto\" or a supported font family name");
+        }
         if !(10..=32).contains(&self.font_size) {
             bail!("font_size must be between 10 and 32");
         }
@@ -263,8 +274,16 @@ mod tests {
     fn validates_font_and_scrollback_bounds() {
         let mut settings = Settings::default();
         assert!(settings.validate().is_ok());
+        assert_eq!(settings.font_family, "auto");
         settings.font_size = 9;
         assert!(settings.validate().is_err());
+        settings.font_size = 15;
+        settings.font_family = "Comic Sans MS".into();
+        assert!(settings.validate().is_err());
+        settings.font_family = "../../evil.ttf".into();
+        assert!(settings.validate().is_err());
+        settings.font_family = "JetBrains Mono".into();
+        assert!(settings.validate().is_ok());
     }
 
     #[test]
@@ -300,6 +319,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("rusmux-settings-{}.toml", std::process::id()));
         let mut settings = Settings {
+            font_family: "Consolas".into(),
             font_size: 18,
             scrollback: 20_000,
             high_contrast: true,
@@ -309,6 +329,9 @@ mod tests {
             window_decorations: false,
             copy_on_select: true,
             startup_banner: false,
+            bell_enabled: false,
+            restore_session: false,
+            restore_scrollback: true,
             cursor_shape: CursorShape::Bar,
             ..Settings::default()
         };
@@ -316,6 +339,7 @@ mod tests {
         settings.background = custom.clone();
         settings.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.font_family, "Consolas");
         assert_eq!(loaded.font_size, settings.font_size);
         assert_eq!(loaded.scrollback, settings.scrollback);
         assert_eq!(loaded.efficiency_mode, settings.efficiency_mode);
@@ -325,6 +349,9 @@ mod tests {
         assert!(!loaded.window_decorations);
         assert!(loaded.copy_on_select);
         assert!(!loaded.startup_banner);
+        assert!(!loaded.bell_enabled);
+        assert!(!loaded.restore_session);
+        assert!(loaded.restore_scrollback);
         assert_eq!(loaded.cursor_shape, CursorShape::Bar);
         assert_eq!(loaded.background, custom);
         std::fs::remove_file(path).unwrap();
@@ -338,6 +365,7 @@ mod tests {
         ));
         std::fs::write(&path, "font_size = 18\n").unwrap();
         let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.font_family, "auto");
         assert!(!loaded.efficiency_mode);
         assert!(!loaded.high_contrast);
         assert!(!loaded.local_history_enabled);
@@ -348,6 +376,9 @@ mod tests {
         assert!(loaded.show_scrollbar);
         assert!(!loaded.copy_on_select);
         assert!(loaded.startup_banner);
+        assert!(loaded.bell_enabled);
+        assert!(loaded.restore_session);
+        assert!(!loaded.restore_scrollback);
         std::fs::remove_file(path).unwrap();
     }
 
