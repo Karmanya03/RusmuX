@@ -17,6 +17,8 @@ pub fn set_efficiency_mode(process_id: u32, enabled: bool) -> Result<()> {
         },
     };
 
+    // SAFETY: `OpenProcess` takes a plain access mask and process ID and returns
+    // either a null value or an owned handle that is closed below.
     let process = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, process_id) };
     if process.is_null() {
         return Err(std::io::Error::last_os_error())
@@ -32,6 +34,8 @@ pub fn set_efficiency_mode(process_id: u32, enabled: bool) -> Result<()> {
             0
         },
     };
+    // SAFETY: the handle is valid, and the pointer and byte length describe the
+    // stack-local `PROCESS_POWER_THROTTLING_STATE` value.
     let result = unsafe {
         SetProcessInformation(
             process,
@@ -41,6 +45,8 @@ pub fn set_efficiency_mode(process_id: u32, enabled: bool) -> Result<()> {
         )
     };
     let update_error = (result == 0).then(std::io::Error::last_os_error);
+    // SAFETY: `process` is the live handle returned by `OpenProcess` above and
+    // is closed exactly once here.
     let close_result = unsafe { CloseHandle(process) };
     if let Some(error) = update_error {
         return Err(error).with_context(|| {
@@ -64,6 +70,8 @@ pub fn trim_working_set(process_id: u32) -> Result<()> {
         },
     };
 
+    // SAFETY: `OpenProcess` takes a plain access mask and process ID and returns
+    // either a null value or an owned handle that is closed below.
     let process =
         unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, process_id) };
     if process.is_null() {
@@ -72,8 +80,11 @@ pub fn trim_working_set(process_id: u32) -> Result<()> {
         });
     }
 
+    // SAFETY: `process` is a live handle opened with PROCESS_SET_QUOTA.
     let result = unsafe { K32EmptyWorkingSet(process) };
     let trim_error = (result == 0).then(std::io::Error::last_os_error);
+    // SAFETY: `process` is the live handle returned by `OpenProcess` above and
+    // is closed exactly once here.
     let close_result = unsafe { CloseHandle(process) };
     if let Some(error) = trim_error {
         return Err(error)
@@ -96,6 +107,8 @@ pub fn working_set_bytes(process_id: u32) -> Result<u64> {
         },
     };
 
+    // SAFETY: `OpenProcess` takes a plain access mask and process ID and returns
+    // either a null value or an owned handle that is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
     if process.is_null() {
         return Err(std::io::Error::last_os_error())
@@ -106,6 +119,8 @@ pub fn working_set_bytes(process_id: u32) -> Result<u64> {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
     };
+    // SAFETY: the handle is valid, and the pointer and byte length describe the
+    // live stack-local `PROCESS_MEMORY_COUNTERS_EX` value.
     let result = unsafe {
         K32GetProcessMemoryInfo(
             process,
@@ -114,6 +129,8 @@ pub fn working_set_bytes(process_id: u32) -> Result<u64> {
         )
     };
     let query_error = (result == 0).then(std::io::Error::last_os_error);
+    // SAFETY: `process` is the live handle returned by `OpenProcess` above and
+    // is closed exactly once here.
     let close_result = unsafe { CloseHandle(process) };
     if let Some(error) = query_error {
         return Err(error)

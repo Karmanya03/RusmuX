@@ -14,6 +14,8 @@ Windows builds provide opt-in execution-speed throttling, explicit manual workin
 
 ## Differentiating features to evaluate
 
+- **Non-overlapping chrome and panels:** the shared top-bar layout, clip stack, ellipsis labels, exclusive centred modal cards with a dim backdrop, opaque responsive startup banner, and scrollbar gutter are implemented. Moving layout and panels out of `src/main.rs` into small modules remains future cleanup.
+- **Kitty-aligned bindings and CyberSec shortcuts:** tab switching/moving, scrollback keys, font zoom, fullscreen, search aliases, input lock, safe diagnostics copy, link confirmation, and read-only security quick actions are implemented. Configurable keybindings and a command prompt mode (like Kitty's `kitty +kitten`/remote control) remain future work.
 - **Command blocks in scrollback:** basic OSC 133 blocks show command, duration, and exit status, with bounded in-memory history and gutter markers. Sourceable Bash, Zsh, Fish, and PowerShell integrations are included; other shells and richer scrollback navigation remain future work.
 - **Local session search:** opt-in local search now indexes bounded command/status/duration data and short output excerpts, with a fixed 2,000-entry cap and clear-history action. Per-age retention controls and richer cross-session grouping remain future work.
 - **Safe session capsules:** export a reproducible session description with selected environment keys, working directory, and replayable input; redact likely secrets and show the redaction preview before export.

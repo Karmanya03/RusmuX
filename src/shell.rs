@@ -86,10 +86,6 @@ impl ShellProfile {
         Self { program, kind }
     }
 
-    pub fn display_name(&self) -> String {
-        format!("{} ({})", self.kind.label(), self.program)
-    }
-
     /// Arguments that make the shell run one command and then exit.
     pub fn command_args(&self, command: &str) -> Vec<String> {
         match self.kind {

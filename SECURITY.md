@@ -22,6 +22,16 @@ A focused review of RusmuX 2.1.0 checked local file handling, terminal input and
 
 The banner reads only allowlisted local identity values (`USERNAME`, `USER`, `LOGNAME`, `COMPUTERNAME`, `HOSTNAME`), keeps short printable ASCII identity characters, and prints no environment dump, paths, tokens, or history. Residual risks: configuration and history files are not encrypted; a local process running with the same user rights can still read files that user owns. Release packages remain unsigned. `cargo audit` should be rerun after the dependency update in 2.1.0.
 
+## 2.3.0 security review (2026-12-23)
+
+A focused review of the 2.3.0 UI, shortcut, and CyberSec additions checked input lock, diagnostics copy, quick actions, and link opening:
+
+- Input lock (`Ctrl+Shift+L`) blocks keyboard input, IME commit, paste, and mouse-report writes to the PTY. Local selection, copy, menus, and panels remain available; unlocking requires the shortcut or menu action. It is a local guard against accidental keystrokes, not a session lock, and the shell process keeps running.
+- The diagnostics snapshot (`Ctrl+Shift+I`) includes only version, platform, shell family, renderer label, tab count, and settings flags. It excludes environment values, file paths, command text, and terminal output.
+- Quick actions remain a fixed, allowlisted table. The new palette search field only filters static titles, commands, and groups, and never sends text to the shell. The eight Security actions are read-only inspection commands (listening ports, established connections, UDP sockets, top processes, user/privileges, firewall status, network configuration, logged-in sessions); they run in a new tab only after selection and Enter. On Windows, `cmd.exe` as default shell runs palette actions through `powershell.exe` so PowerShell syntax is not evaluated by `cmd.exe`.
+- OSC 8 links now open only after Ctrl/Command-click shows a confirmation modal and the URL is validated again. The URL is never opened from the modal without an explicit Enter.
+- Clipping is a drawing guard only: menus and modal panels are exclusive, but they do not change shell permissions or sandbox terminal programs.
+
 ## Audit snapshot
 
 The audit on 2026-12-22 ran `cargo audit` against the RusmuX 2.2.0 development lockfile (394 resolved crate dependencies). It found **no known vulnerable advisories** and four informational unmaintained-dependency warnings. None has a fixed version listed by RustSec:
@@ -55,12 +65,13 @@ Review any new `cargo audit` result rather than adding an ignore entry without d
 - Windows release manifests request `asInvoker`; RusmuX does not request administrator privileges. The per-user setup executable uses `PrivilegesRequired=lowest`, and the PowerShell archive installer verifies SHA-256 before extraction. Neither installer requires or invokes UAC.
 - Terminal sequences from child programs can alter the emulated screen and window title. OSC clipboard read/write requests are not implemented.
 - Release builds use unwinding rather than abort-on-panic. Panics while parsing a PTY output chunk are caught at that boundary, the affected shell is terminated, and the pane reports the failure instead of taking down the entire application.
-- OSC 8 hyperlinks are limited to bounded, validated HTTP(S) URLs and open only after an explicit Ctrl/Command-click through the system URL handler.
+- OSC 8 hyperlinks are limited to bounded, validated HTTP(S) URLs. Ctrl/Command-click opens a confirmation modal; the URL is validated again and passed to the system URL handler only after Enter.
 - Workspace restoration stores tab names, split presence, active selection, and bounded absolute working directories in `workspace.toml`; it does not persist commands, environment values, shell history, or scrollback. Working directories are accepted from OSC 7 only when they use a local `file://` URI and currently name an existing directory. Child programs can emit OSC 7, so the saved directory is shell-reported terminal data rather than an authenticated fact. Workspace files are size-limited and written owner-only on Unix.
-- The startup banner shows a sanitized username, machine name, platform, detected shell, time-aware greeting, security tip, and local ASCII art. It makes no network requests and reads no files outside allowlisted environment variables.
+- The startup banner shows a sanitized username, machine name, platform, detected shell, local clock time, terminal/theme/renderer labels, scrollback/tab/input-lock flags, greeting, tip, and procedurally generated ASCII art. It makes no network requests and reads no files outside allowlisted environment variables and the local clock.
 - OSC 133 command blocks retain at most 512 command strings and status/duration records in memory per pane. RusmuX does not install shell hooks or persist this command data.
 - Child processes can emit OSC 133 directly and thereby forge displayed command metadata; treat command-block labels as terminal output, not a trusted audit log.
 - High-contrast rendering is a user-selected visual preference, follows the Windows system high-contrast setting, and overrides colors reported by terminal programs. The AccessKit tree exposes tab labels and visible text from the active terminal pane(s), and screen-reader tab activation is supported. Terminal text is read-only; modal panels and off-screen scrollback are not exposed.
+- Input lock and the diagnostics snapshot are local UI safeguards. Input lock does not stop the shell process or block terminal output; it only prevents keyboard, IME, paste, and mouse-report writes until unlocked.
 - Local command history is disabled by default. When enabled it stores at most 2,000 command/status/duration records and up to 512 bytes of output excerpt per command in an owner-only file in the user's config directory on Unix; it is unencrypted and can be cleared from the search panel.
 - Clipboard paste sends selected clipboard text to the active shell after stripping terminal control characters (CR, LF, and TAB stay). Multi-line pastes require confirmation and show a sanitized first-line preview; single-line pastes are sent immediately. Treat pasted commands and clipboard contents as untrusted.
 - Linux installation is per-user by default. Explicit `--set-default` behavior uses `sudo` to add `/usr/local/bin/rusmux` and change the `x-terminal-emulator` alternatives group. Review downloaded bootstrap scripts before running them. Release checksums detect accidental corruption but do not authenticate the publisher.

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION=2.2.0
+VERSION=2.3.0
 REPOSITORY=https://github.com/Karmanya03/RusmuX
 OS=$(uname -s)
 ARCH=$(uname -m)

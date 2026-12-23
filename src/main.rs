@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser as ClapParser;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Write},
@@ -28,7 +29,7 @@ use winit::{
     event::{ElementState, Event, Ime, KeyEvent, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{Icon, Window},
+    window::{Fullscreen, Icon, Window},
 };
 
 mod accessibility;
@@ -45,10 +46,17 @@ mod terminal_modes;
 mod terminal_queries;
 mod workspace;
 
-const TAB_BAR_HEIGHT: u32 = 32;
-const TAB_WIDTH: u32 = 160;
-const TAB_CONTROLS_WIDTH: u32 = 104;
-const MENU_BAR_WIDTH: u32 = 300;
+const MENU_BAR_HEIGHT: u32 = 30;
+const TAB_ROW_HEIGHT: u32 = 34;
+const TAB_BAR_HEIGHT: u32 = MENU_BAR_HEIGHT + TAB_ROW_HEIGHT;
+const TAB_WIDTH: u32 = 168;
+const TAB_MAX_WIDTH: u32 = 220;
+const TAB_CLOSE_WIDTH: u32 = 28;
+const TOP_BAR_PADDING_X: u32 = 6;
+const PLUS_BUTTON_WIDTH: u32 = 32;
+const STATUS_PILL_WIDTH: u32 = 132;
+const MIN_WINDOW_WIDTH: u32 = 480;
+const MIN_WINDOW_HEIGHT: u32 = 320;
 const MAX_TAB_NAME_CHARS: usize = 16;
 const MAX_TERMINAL_TABS: usize = 32;
 const SPLIT_GUTTER: u32 = 2;
@@ -62,6 +70,448 @@ const MAX_COMMAND_BLOCKS: usize = 512;
 const MAX_COMMAND_CHARS: usize = 256;
 const PTY_READ_BYTES: usize = 16 * 1024;
 const PTY_QUEUE_CHUNKS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn right(self) -> u32 {
+        self.x.saturating_add(self.w)
+    }
+
+    fn bottom(self) -> u32 {
+        self.y.saturating_add(self.h)
+    }
+
+    fn contains(self, x: u32, y: u32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        Self {
+            x,
+            y,
+            w: right.saturating_sub(x),
+            h: bottom.saturating_sub(y),
+        }
+    }
+}
+
+thread_local! {
+    static DRAW_CLIP: Cell<Option<Rect>> = const { Cell::new(None) };
+}
+
+fn active_clip() -> Option<Rect> {
+    DRAW_CLIP.with(Cell::get)
+}
+
+struct ClipGuard(Option<Rect>);
+
+impl ClipGuard {
+    fn new(rect: Rect) -> Self {
+        let previous = DRAW_CLIP.with(|clip| {
+            let previous = clip.get();
+            clip.set(Some(previous.map_or(rect, |old| old.intersect(rect))));
+            previous
+        });
+        Self(previous)
+    }
+}
+
+impl Drop for ClipGuard {
+    fn drop(&mut self) {
+        DRAW_CLIP.with(|clip| clip.set(self.0));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAction {
+    NewTab,
+    CloseTab,
+    RenameTab,
+    NewWindow,
+    Quit,
+    SplitPane,
+    FocusPane,
+    Palette,
+    SessionHistory,
+    Copy,
+    Paste,
+    Find,
+    CopyDiagnostics,
+    Settings,
+    ResourceMonitor,
+    ToggleInputLock,
+    ToggleFullscreen,
+    ToggleBanner,
+    Shortcuts,
+    CommandBlocks,
+    About,
+}
+
+struct MenuItem {
+    label: &'static str,
+    shortcut: &'static str,
+    action: MenuAction,
+}
+
+struct MenuDef {
+    title: &'static str,
+    items: &'static [MenuItem],
+}
+
+const MENU_SESSION: &[MenuItem] = &[
+    MenuItem {
+        label: "New Tab",
+        shortcut: "Ctrl+Shift+T",
+        action: MenuAction::NewTab,
+    },
+    MenuItem {
+        label: "Close Tab",
+        shortcut: "Ctrl+Shift+W",
+        action: MenuAction::CloseTab,
+    },
+    MenuItem {
+        label: "Rename Tab",
+        shortcut: "F2",
+        action: MenuAction::RenameTab,
+    },
+    MenuItem {
+        label: "New Window",
+        shortcut: "Ctrl+Shift+N",
+        action: MenuAction::NewWindow,
+    },
+    MenuItem {
+        label: "Quit",
+        shortcut: "Ctrl+Shift+Q",
+        action: MenuAction::Quit,
+    },
+];
+
+const MENU_ACTIONS: &[MenuItem] = &[
+    MenuItem {
+        label: "Split Pane",
+        shortcut: "Ctrl+Shift+D",
+        action: MenuAction::SplitPane,
+    },
+    MenuItem {
+        label: "Switch Pane",
+        shortcut: "Alt+Left/Right",
+        action: MenuAction::FocusPane,
+    },
+    MenuItem {
+        label: "Command Palette",
+        shortcut: "Ctrl+Shift+P",
+        action: MenuAction::Palette,
+    },
+    MenuItem {
+        label: "Session History",
+        shortcut: "Ctrl+Shift+H",
+        action: MenuAction::SessionHistory,
+    },
+];
+
+const MENU_EDIT: &[MenuItem] = &[
+    MenuItem {
+        label: "Copy Selection",
+        shortcut: "Ctrl+Shift+C",
+        action: MenuAction::Copy,
+    },
+    MenuItem {
+        label: "Paste",
+        shortcut: "Ctrl+Shift+V",
+        action: MenuAction::Paste,
+    },
+    MenuItem {
+        label: "Find in Scrollback",
+        shortcut: "Ctrl+Shift+F",
+        action: MenuAction::Find,
+    },
+    MenuItem {
+        label: "Copy Diagnostics",
+        shortcut: "Ctrl+Shift+I",
+        action: MenuAction::CopyDiagnostics,
+    },
+];
+
+const MENU_VIEW: &[MenuItem] = &[
+    MenuItem {
+        label: "Preferences",
+        shortcut: "Ctrl+,",
+        action: MenuAction::Settings,
+    },
+    MenuItem {
+        label: "Resource Monitor",
+        shortcut: "Ctrl+Shift+R",
+        action: MenuAction::ResourceMonitor,
+    },
+    MenuItem {
+        label: "Lock Terminal Input",
+        shortcut: "Ctrl+Shift+L",
+        action: MenuAction::ToggleInputLock,
+    },
+    MenuItem {
+        label: "Fullscreen",
+        shortcut: "F11",
+        action: MenuAction::ToggleFullscreen,
+    },
+    MenuItem {
+        label: "Startup Banner",
+        shortcut: "",
+        action: MenuAction::ToggleBanner,
+    },
+];
+
+const MENU_HELP: &[MenuItem] = &[
+    MenuItem {
+        label: "Keyboard Shortcuts",
+        shortcut: "F1",
+        action: MenuAction::Shortcuts,
+    },
+    MenuItem {
+        label: "Command Blocks",
+        shortcut: "Ctrl+Shift+B",
+        action: MenuAction::CommandBlocks,
+    },
+    MenuItem {
+        label: "About RusmuX",
+        shortcut: "",
+        action: MenuAction::About,
+    },
+];
+
+const MENUS: [MenuDef; 5] = [
+    MenuDef {
+        title: "Session",
+        items: MENU_SESSION,
+    },
+    MenuDef {
+        title: "Actions",
+        items: MENU_ACTIONS,
+    },
+    MenuDef {
+        title: "Edit",
+        items: MENU_EDIT,
+    },
+    MenuDef {
+        title: "View",
+        items: MENU_VIEW,
+    },
+    MenuDef {
+        title: "Help",
+        items: MENU_HELP,
+    },
+];
+
+const SHORTCUT_HELP: &[(&str, &str)] = &[
+    ("Ctrl+Shift+T", "New shell tab"),
+    (
+        "Ctrl+Shift+W  /  Ctrl+Shift+Q",
+        "Close focused pane, then tab",
+    ),
+    ("Ctrl+Shift+Left / Right", "Previous / next tab (Kitty)"),
+    ("Ctrl+Tab  /  Ctrl+Shift+Tab", "Next / previous tab"),
+    (
+        "Ctrl+Shift+,  /  Ctrl+Shift+.",
+        "Move tab backward / forward",
+    ),
+    ("F2  /  Ctrl+Shift+Alt+T", "Rename the current tab"),
+    ("Ctrl+Shift+D", "Split the current tab side by side"),
+    ("Alt+Left  /  Alt+Right", "Focus the left / right pane"),
+    (
+        "Ctrl+Shift+N  /  Ctrl+Shift+Enter",
+        "Open a separate window",
+    ),
+    ("Ctrl+Shift+C  /  Ctrl+Insert", "Copy the current selection"),
+    (
+        "Ctrl+Shift+V  /  Shift+Insert",
+        "Paste (multi-line asks first)",
+    ),
+    ("Ctrl+Shift+F  /  Ctrl+Shift+/", "Find in scrollback"),
+    ("Ctrl+Shift+Up / Down", "Scroll output one line"),
+    ("Ctrl+Shift+PageUp / PageDown", "Scroll output one page"),
+    (
+        "Ctrl+Shift+Home  /  Ctrl+Shift+End",
+        "Scroll to oldest / newest output",
+    ),
+    ("Shift+PageUp / PageDown", "Scroll output one page"),
+    ("Ctrl+Shift+B", "Recent command blocks"),
+    ("Ctrl+Shift+H", "Local session history search"),
+    ("Ctrl+Shift+P", "Searchable quick action palette"),
+    ("Ctrl+Shift+L", "Lock / unlock terminal input"),
+    ("Ctrl+Shift+I", "Copy a safe diagnostics snapshot"),
+    ("F11  /  Ctrl+Shift+F11", "Toggle fullscreen"),
+    ("Ctrl+Shift+=  /  -  /  0", "Font larger / smaller / reset"),
+    ("Ctrl+Shift+R", "Resource monitor (Windows)"),
+    ("Ctrl+,", "Preferences"),
+    ("F1", "Show this shortcut list"),
+    ("Esc", "Close the open menu or panel"),
+    (
+        "Ctrl+Click / Command+Click",
+        "Review an OSC 8 link before opening",
+    ),
+];
+
+const ABOUT_LINES: &[&str] = &[
+    "RusmuX is a native terminal emulator written in Rust.",
+    "It uses a real PTY, bounded output, and local-only preferences.",
+    "No telemetry, cloud relay, or automatic shell-hook installer is built in.",
+    "Shortcuts and workspace layout stay on this machine.",
+    "Built with winit, vt100, swash, and WGPU or softbuffer presentation.",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayKind {
+    LinkPrompt,
+    HistorySearch,
+    Search,
+    PendingPaste,
+    Rename,
+    Settings,
+    Resource,
+    CommandBlocks,
+    Help,
+    Palette,
+}
+
+#[derive(Clone)]
+struct TopBarLayout {
+    menu_x: [u32; 5],
+    menu_w: [u32; 5],
+    menu_end: u32,
+    tabs_x: u32,
+    tab_width: u32,
+    capacity: usize,
+    status: Option<Rect>,
+    plus: Rect,
+    metric: CellMetric,
+    font_size: f32,
+    row_height: u32,
+}
+
+fn chrome_font_size(settings_font: u8) -> f32 {
+    f32::from(settings_font).clamp(10.0, 13.0)
+}
+
+fn top_bar_layout(width: u32, metric: CellMetric, font_size: f32) -> TopBarLayout {
+    let mut menu_x = [0u32; 5];
+    let mut menu_w = [0u32; 5];
+    let mut x = TOP_BAR_PADDING_X;
+    for (index, menu) in MENUS.iter().enumerate() {
+        let item_width = (menu.title.chars().count() as u32)
+            .saturating_mul(metric.width)
+            .saturating_add(20)
+            .max(44);
+        menu_x[index] = x;
+        menu_w[index] = item_width;
+        x = x.saturating_add(item_width);
+    }
+    let menu_end = x.min(width);
+    let status_width = if width >= 760 && menu_end.saturating_add(STATUS_PILL_WIDTH + 16) <= width {
+        STATUS_PILL_WIDTH
+    } else {
+        0
+    };
+    let status = (status_width > 0).then(|| {
+        Rect::new(
+            width.saturating_sub(status_width.saturating_add(8)),
+            MENU_BAR_HEIGHT.saturating_sub(22) / 2,
+            status_width,
+            22,
+        )
+    });
+    let plus_x = width.saturating_sub(PLUS_BUTTON_WIDTH.saturating_add(8));
+    let plus = Rect::new(
+        plus_x,
+        MENU_BAR_HEIGHT + TAB_ROW_HEIGHT.saturating_sub(24) / 2,
+        PLUS_BUTTON_WIDTH,
+        24,
+    );
+    let tabs_x = TOP_BAR_PADDING_X;
+    let available = plus_x.saturating_sub(tabs_x.saturating_add(6)).max(48);
+    let capacity = (available / TAB_WIDTH).max(1) as usize;
+    let tab_width = if capacity == 1 && available < TAB_WIDTH {
+        available.clamp(48, TAB_WIDTH)
+    } else {
+        (available / capacity as u32).min(TAB_MAX_WIDTH)
+    };
+    TopBarLayout {
+        menu_x,
+        menu_w,
+        menu_end,
+        tabs_x,
+        tab_width,
+        capacity,
+        status,
+        plus,
+        metric,
+        font_size,
+        row_height: (metric.height + 10).max(24),
+    }
+}
+
+fn menu_dropdown_rect(size: PhysicalSize<u32>, bar: &TopBarLayout, menu: usize) -> Rect {
+    let items = MENUS[menu].items;
+    let longest = items
+        .iter()
+        .map(|item| {
+            item.label.chars().count()
+                + item.shortcut.chars().count()
+                + if item.shortcut.is_empty() { 0 } else { 2 }
+        })
+        .max()
+        .unwrap_or(12) as u32;
+    let width = longest
+        .saturating_mul(bar.metric.width)
+        .saturating_add(30)
+        .max(190)
+        .min(size.width.saturating_sub(16));
+    let x = bar.menu_x[menu].min(size.width.saturating_sub(8).saturating_sub(width));
+    let height = items.len() as u32 * bar.row_height;
+    Rect::new(x, TAB_BAR_HEIGHT, width, height)
+}
+
+fn modal_rect(size: PhysicalSize<u32>, max_w: u32, max_h: u32, margin: u32) -> Rect {
+    let available_w = size.width.saturating_sub(margin.saturating_mul(2));
+    let available_h = size
+        .height
+        .saturating_sub(TAB_BAR_HEIGHT.saturating_add(margin.saturating_mul(2)));
+    let w = max_w.min(available_w);
+    let h = max_h.min(available_h);
+    Rect::new(
+        size.width.saturating_sub(w) / 2,
+        TAB_BAR_HEIGHT + margin + available_h.saturating_sub(h) / 2,
+        w,
+        h,
+    )
+}
+
+fn fit_text(text: &str, max_width: u32, metric: CellMetric) -> String {
+    let max_chars = (max_width / metric.width.max(1)) as usize;
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let mut fitted: String = text.chars().take(max_chars - 3).collect();
+    fitted.push_str("...");
+    fitted
+}
 
 #[derive(ClapParser, Debug, Default)]
 #[command(version, about = "A graphical terminal emulator")]
@@ -378,6 +828,13 @@ struct App {
     dragging_tab: Option<usize>,
     open_menu: Option<usize>,
     help_panel: Option<usize>,
+    help_scroll: usize,
+    palette_query: String,
+    link_prompt: Option<String>,
+    input_locked: bool,
+    fullscreen: bool,
+    default_font_size: u8,
+    notice: Option<(String, Instant)>,
     settings: settings::Settings,
     system_high_contrast: bool,
     settings_path: PathBuf,
@@ -1239,6 +1696,8 @@ fn system_high_contrast_enabled() -> bool {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
     };
+    // SAFETY: `preferences` is a live stack value whose `cbSize` matches its
+    // own type, and the pointer stays valid for the call.
     let succeeded = unsafe {
         SystemParametersInfoW(
             SPI_GETHIGHCONTRAST,
@@ -1292,6 +1751,10 @@ fn main() -> Result<()> {
                 .with_title("Rusmux")
                 .with_window_icon(Some(icon))
                 .with_inner_size(window_size)
+                .with_min_inner_size(LogicalSize::new(
+                    f64::from(MIN_WINDOW_WIDTH),
+                    f64::from(MIN_WINDOW_HEIGHT),
+                ))
                 .with_decorations(settings.window_decorations)
                 .with_visible(false),
         )?,
@@ -1323,7 +1786,7 @@ fn main() -> Result<()> {
     let metric = measure_cell(&font[0], f32::from(settings.font_size));
     let size = window.inner_size();
     let padding = u32::from(settings.window_padding);
-    let (cols, rows) = grid_size(size, metric, padding);
+    let (cols, rows) = grid_size(size, metric, padding, settings.show_scrollbar);
     let layouts = saved_workspace
         .as_ref()
         .map(|workspace| workspace.tabs.as_slice())
@@ -1378,8 +1841,12 @@ fn main() -> Result<()> {
         if layout.is_some_and(|layout| layout.split) {
             let pane_width =
                 split_right_width(size.width, layout.map_or(0.5, |layout| layout.split_ratio));
-            let (pane_cols, pane_rows) =
-                grid_size(PhysicalSize::new(pane_width, size.height), metric, padding);
+            let (pane_cols, pane_rows) = grid_size(
+                PhysicalSize::new(pane_width, size.height),
+                metric,
+                padding,
+                settings.show_scrollbar,
+            );
             match spawn_shell(
                 &Args {
                     shell: args.shell.clone(),
@@ -1413,8 +1880,10 @@ fn main() -> Result<()> {
                 PhysicalSize::new(split_left_width(size.width, tab.split_ratio), size.height);
             let right_size =
                 PhysicalSize::new(split_right_width(size.width, tab.split_ratio), size.height);
-            let (left_cols, left_rows) = grid_size(left_size, metric, padding);
-            let (right_cols, right_rows) = grid_size(right_size, metric, padding);
+            let (left_cols, left_rows) =
+                grid_size(left_size, metric, padding, settings.show_scrollbar);
+            let (right_cols, right_rows) =
+                grid_size(right_size, metric, padding, settings.show_scrollbar);
             resize_terminal(&mut tab.terminal, left_cols, left_rows, left_size);
             resize_terminal(&mut right.terminal, right_cols, right_rows, right_size);
         }
@@ -1459,6 +1928,13 @@ fn main() -> Result<()> {
         dragging_tab: None,
         open_menu: None,
         help_panel: None,
+        help_scroll: 0,
+        palette_query: String::new(),
+        link_prompt: None,
+        input_locked: false,
+        fullscreen: false,
+        default_font_size: settings.font_size,
+        notice: None,
         settings,
         system_high_contrast,
         settings_path,
@@ -1519,10 +1995,19 @@ fn main() -> Result<()> {
             app.window.set_visible(true);
             app.window.request_redraw();
         }
+        let mut deadline: Option<Instant> = None;
         if app.resource_panel_open
             && let Some(sampled_at) = app.resource_sampled_at
         {
-            target.set_control_flow(ControlFlow::WaitUntil(sampled_at + Duration::from_secs(1)));
+            deadline = Some(sampled_at + Duration::from_secs(1));
+        }
+        if let Some((_, until)) = &app.notice
+            && *until > Instant::now()
+        {
+            deadline = Some(deadline.map_or(*until, |current| current.min(*until)));
+        }
+        if let Some(deadline) = deadline {
+            target.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             target.set_control_flow(ControlFlow::Wait);
         }
@@ -1639,7 +2124,7 @@ fn main() -> Result<()> {
                         }
                     }
                     WindowEvent::MouseWheel { delta, .. } => {
-                        if app.command_blocks_open || app.history_search_query.is_some() {
+                        if app.modal_overlay_open() || app.banner_visible {
                             return;
                         }
                         let amount = match delta {
@@ -1654,31 +2139,25 @@ fn main() -> Result<()> {
                                 return;
                             }
                         }
-                        let terminal = app.active_terminal_mut();
-                        terminal.scroll = (terminal.scroll + amount)
+                        let terminal = app.active_terminal();
+                        let target = (terminal.scroll + amount)
                             .clamp(0, terminal.parser.screen().scrollback_len() as i32);
-                        terminal
-                            .parser
-                            .screen_mut()
-                            .set_scrollback(terminal.scroll as usize);
-                        app.window.request_redraw();
+                        app.scroll_terminal(target);
                     }
                     WindowEvent::CursorMoved { position, .. } => {
                         app.cursor_position = (position.x, position.y);
                         if let Some(source) = app.dragging_tab
+                            && position.y >= f64::from(MENU_BAR_HEIGHT)
                             && position.y < f64::from(TAB_BAR_HEIGHT)
                         {
                             let width = app.window.inner_size().width;
+                            let bar = app.top_bar(width);
                             let visible_start = app.first_visible_tab(width);
-                            let capacity = (width
-                                .saturating_sub(MENU_BAR_WIDTH + TAB_CONTROLS_WIDTH)
-                                / TAB_WIDTH)
-                                .max(1) as usize;
+                            let relative = (position.x.max(0.0) as u32).saturating_sub(bar.tabs_x);
                             let destination = (visible_start
-                                + ((position.x.max(0.0) as u32).saturating_sub(MENU_BAR_WIDTH)
-                                    / TAB_WIDTH) as usize)
+                                + (relative / bar.tab_width.max(1)) as usize)
                                 .min(app.tabs.len().saturating_sub(1))
-                                .min(visible_start + capacity - 1);
+                                .min(visible_start + bar.capacity - 1);
                             if source != destination {
                                 let tab = app.tabs.remove(source);
                                 app.tabs.insert(destination, tab);
@@ -1700,8 +2179,8 @@ fn main() -> Result<()> {
                             app.window.request_redraw();
                             return;
                         }
-                        if !app.command_blocks_open
-                            && app.history_search_query.is_none()
+                        if app.active_overlay().is_none()
+                            && !app.banner_visible
                             && app.tabs[app.active_tab].right.is_some()
                         {
                             let pane_width = split_left_width(
@@ -1749,6 +2228,7 @@ fn main() -> Result<()> {
                         if state == ElementState::Pressed && app.banner_visible {
                             app.banner_visible = false;
                             app.window.request_redraw();
+                            return;
                         }
                         let Some(code) = (match button {
                             winit::event::MouseButton::Left => Some(0u8),
@@ -1762,141 +2242,84 @@ fn main() -> Result<()> {
                         app.mouse_cell =
                             app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
                         if is_left && state == ElementState::Pressed {
-                            if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT)
-                                || app.open_menu.is_some()
+                            let size = app.window.inner_size();
+                            let x = app.cursor_position.0.max(0.0) as u32;
+                            let y = app.cursor_position.1.max(0.0) as u32;
+                            if y >= TAB_BAR_HEIGHT
+                                && let Some(menu) = app.open_menu
                             {
-                                let x = app.cursor_position.0.max(0.0) as u32;
-                                if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT)
-                                    && x < MENU_BAR_WIDTH
-                                {
-                                    let menu = (x / 60).min(4) as usize;
-                                    app.open_menu = if app.open_menu == Some(menu) {
-                                        None
-                                    } else {
-                                        Some(menu)
-                                    };
-                                    app.window.request_redraw();
-                                    return;
-                                }
-                                if let Some(menu) = app.open_menu
-                                    && app.cursor_position.1 >= f64::from(TAB_BAR_HEIGHT)
-                                {
-                                    let labels: [&[&str]; 5] = [
-                                        &["New Tab", "Close Tab", "New Window", "Quit"],
-                                        &["Split Pane", "Command Palette", "Session History"],
-                                        &["Copy", "Paste", "Find in Scrollback"],
-                                        &["Settings", "Resource Monitor", "Toggle Banner"],
-                                        &["Keyboard Shortcuts", "Command Blocks", "About Rusmux"],
-                                    ];
-                                    let row = ((app.cursor_position.1.max(0.0) as u32)
-                                        .saturating_sub(TAB_BAR_HEIGHT)
-                                        / 28)
-                                        as usize;
-                                    if let Some(label) = labels[menu].get(row) {
-                                        match (menu, *label) {
-                                            (0, "New Tab") => {
-                                                let _ = app.open_tab(None, Vec::new(), None);
-                                            }
-                                            (0, "Close Tab") => app.close_active_tab(),
-                                            (0, "New Window") => {
-                                                let _ = app.open_window();
-                                            }
-                                            (0, "Quit") => app.should_exit = true,
-                                            (1, "Split Pane") => {
-                                                let _ = app.split_active_tab();
-                                            }
-                                            (1, "Command Palette") => {
-                                                app.palette_open = true;
-                                                app.palette_selection = 0;
-                                            }
-                                            (1, "Session History") => app.open_history_search(),
-                                            (2, "Copy") => {
-                                                app.copy_selection_to_clipboard();
-                                            }
-                                            (2, "Paste") => {
-                                                if let Some(text) = app
-                                                    .clipboard
-                                                    .as_mut()
-                                                    .and_then(|clip| clip.get_text().ok())
-                                                {
-                                                    if is_multiline_paste(&text) {
-                                                        app.pending_paste = Some(text);
-                                                    } else {
-                                                        app.send_paste(&text);
-                                                    }
-                                                }
-                                            }
-                                            (2, "Find in Scrollback") => {
-                                                app.search_query = Some(String::new());
-                                                app.search_matches.clear();
-                                                app.search_selection = 0;
-                                                app.search_match_row = None;
-                                                app.search_performed = false;
-                                            }
-                                            (3, "Settings") => app.settings_open = true,
-                                            (3, "Resource Monitor") => {
-                                                app.resource_panel_open = true;
-                                                app.resource_selection = 0;
-                                                app.resource_sampled_at = None;
-                                            }
-                                            (3, "Toggle Banner") => {
-                                                app.banner_visible = !app.banner_visible
-                                            }
-                                            (4, "Keyboard Shortcuts") => app.help_panel = Some(0),
-                                            (4, "Command Blocks") => app.command_blocks_open = true,
-                                            (4, "About Rusmux") => app.help_panel = Some(1),
-                                            _ => {}
-                                        }
+                                let bar = app.top_bar(size.width);
+                                let dropdown = menu_dropdown_rect(size, &bar, menu);
+                                if dropdown.contains(x, y) {
+                                    let row = ((y - dropdown.y) / bar.row_height.max(1)) as usize;
+                                    if let Some(item) = MENUS[menu].items.get(row) {
+                                        app.run_menu_action(item.action);
                                     }
+                                }
+                                app.open_menu = None;
+                                app.window.request_redraw();
+                                return;
+                            }
+                            if y < MENU_BAR_HEIGHT {
+                                let bar = app.top_bar(size.width);
+                                if bar.status.is_some_and(|rect| rect.contains(x, y)) {
                                     app.open_menu = None;
                                     app.window.request_redraw();
                                     return;
                                 }
-                                if app.cursor_position.1 >= f64::from(TAB_BAR_HEIGHT) {
-                                    app.open_menu = None;
-                                    app.window.request_redraw();
-                                    return;
+                                for index in 0..MENUS.len() {
+                                    let rect = Rect::new(
+                                        bar.menu_x[index],
+                                        0,
+                                        bar.menu_w[index],
+                                        MENU_BAR_HEIGHT,
+                                    );
+                                    if rect.contains(x, y) {
+                                        app.open_menu = if app.open_menu == Some(index) {
+                                            None
+                                        } else {
+                                            Some(index)
+                                        };
+                                        app.window.request_redraw();
+                                        return;
+                                    }
                                 }
-                            }
-                            if app.tabs[app.active_tab].right.is_some()
-                                && app.cursor_position.1 >= f64::from(TAB_BAR_HEIGHT)
-                            {
-                                let split_x = split_left_width(
-                                    app.window.inner_size().width,
-                                    app.tabs[app.active_tab].split_ratio,
-                                );
-                                let x = app.cursor_position.0.max(0.0) as u32;
-                                if x >= split_x.saturating_sub(6)
-                                    && x <= split_x.saturating_add(SPLIT_GUTTER + 6)
-                                {
-                                    app.dragging_split = true;
-                                    return;
+                                app.open_menu = None;
+                                if !app.settings.window_decorations && x > bar.menu_end {
+                                    let _ = app.window.drag_window();
                                 }
+                                app.window.request_redraw();
+                                return;
                             }
-                            if app.cursor_position.1 < f64::from(TAB_BAR_HEIGHT) {
-                                let width = app.window.inner_size().width;
-                                let tab_controls_x = width.saturating_sub(TAB_CONTROLS_WIDTH);
-                                let visible_start = app.first_visible_tab(width);
-                                let capacity = (width
-                                    .saturating_sub(MENU_BAR_WIDTH + TAB_CONTROLS_WIDTH)
-                                    / TAB_WIDTH)
-                                    .max(1) as usize;
-                                let visible =
-                                    app.tabs.len().saturating_sub(visible_start).min(capacity);
-                                let tab_area =
-                                    MENU_BAR_WIDTH + (visible as u32).saturating_mul(TAB_WIDTH);
-                                let x = app.cursor_position.0.max(0.0) as u32;
-                                if x >= width.saturating_sub(36) {
+                            if (MENU_BAR_HEIGHT..TAB_BAR_HEIGHT).contains(&y) {
+                                let bar = app.top_bar(size.width);
+                                app.open_menu = None;
+                                if bar.plus.contains(x, y) {
                                     if let Err(err) = app.open_tab(None, Vec::new(), None) {
                                         eprintln!("rusmux: could not open tab: {err:#}");
                                     }
-                                } else if x >= MENU_BAR_WIDTH && x < tab_controls_x && x < tab_area
-                                {
-                                    let relative_x = x - MENU_BAR_WIDTH;
-                                    let index = (visible_start + (relative_x / TAB_WIDTH) as usize)
+                                    app.window.request_redraw();
+                                    return;
+                                }
+                                let visible_start = app.first_visible_tab(size.width);
+                                let visible = app
+                                    .tabs
+                                    .len()
+                                    .saturating_sub(visible_start)
+                                    .min(bar.capacity);
+                                let tab_area = Rect::new(
+                                    bar.tabs_x,
+                                    MENU_BAR_HEIGHT,
+                                    (visible as u32).saturating_mul(bar.tab_width),
+                                    TAB_ROW_HEIGHT,
+                                );
+                                if tab_area.contains(x, y) {
+                                    let relative_x = x - bar.tabs_x;
+                                    let index = (visible_start
+                                        + (relative_x / bar.tab_width.max(1)) as usize)
                                         .min(app.tabs.len() - 1);
-                                    let within = relative_x % TAB_WIDTH;
-                                    if within >= TAB_WIDTH - 30 {
+                                    let within = relative_x % bar.tab_width.max(1);
+                                    if within >= bar.tab_width.saturating_sub(TAB_CLOSE_WIDTH) {
                                         app.activate_tab(index);
                                         app.close_active_tab();
                                     } else {
@@ -1909,6 +2332,18 @@ fn main() -> Result<()> {
                                 app.window.request_redraw();
                                 return;
                             }
+                            if app.tabs[app.active_tab].right.is_some() && y >= TAB_BAR_HEIGHT {
+                                let split_x = split_left_width(
+                                    size.width,
+                                    app.tabs[app.active_tab].split_ratio,
+                                );
+                                if x >= split_x.saturating_sub(6)
+                                    && x <= split_x.saturating_add(SPLIT_GUTTER + 6)
+                                {
+                                    app.dragging_split = true;
+                                    return;
+                                }
+                            }
                             if (app.modifiers.control_key() || app.modifiers.super_key())
                                 && let Some(uri) = hyperlink_at(
                                     app.active_terminal(),
@@ -1916,9 +2351,8 @@ fn main() -> Result<()> {
                                     app.mouse_cell.1,
                                 )
                             {
-                                if let Err(err) = open_hyperlink(&uri) {
-                                    eprintln!("rusmux: could not open hyperlink: {err:#}");
-                                }
+                                app.link_prompt = Some(uri);
+                                app.window.request_redraw();
                                 return;
                             }
                         }
@@ -1976,13 +2410,26 @@ fn main() -> Result<()> {
                     _ => {}
                 }
             }
-            Event::AboutToWait
+            Event::AboutToWait => {
+                if app.should_exit {
+                    target.exit();
+                    return;
+                }
+                if app
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(_, until)| Instant::now() >= *until)
+                {
+                    app.notice = None;
+                    app.window.request_redraw();
+                }
                 if app.resource_panel_open
                     && app
                         .resource_sampled_at
-                        .is_some_and(|sampled| sampled.elapsed() >= Duration::from_secs(1)) =>
-            {
-                app.window.request_redraw();
+                        .is_some_and(|sampled| sampled.elapsed() >= Duration::from_secs(1))
+                {
+                    app.window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -2326,6 +2773,309 @@ impl App {
         u32::from(self.settings.window_padding)
     }
 
+    fn top_bar(&self, width: u32) -> TopBarLayout {
+        let font_size = chrome_font_size(self.settings.font_size);
+        let metric = measure_cell(&self.font[0], font_size);
+        top_bar_layout(width, metric, font_size)
+    }
+
+    fn active_overlay(&self) -> Option<OverlayKind> {
+        if self.link_prompt.is_some() {
+            Some(OverlayKind::LinkPrompt)
+        } else if self.history_search_query.is_some() {
+            Some(OverlayKind::HistorySearch)
+        } else if self.search_query.is_some() {
+            Some(OverlayKind::Search)
+        } else if self.pending_paste.is_some() {
+            Some(OverlayKind::PendingPaste)
+        } else if self.rename_input.is_some() {
+            Some(OverlayKind::Rename)
+        } else if self.settings_open {
+            Some(OverlayKind::Settings)
+        } else if self.resource_panel_open {
+            Some(OverlayKind::Resource)
+        } else if self.command_blocks_open {
+            Some(OverlayKind::CommandBlocks)
+        } else if self.help_panel.is_some() {
+            Some(OverlayKind::Help)
+        } else if self.palette_open {
+            Some(OverlayKind::Palette)
+        } else {
+            None
+        }
+    }
+
+    fn set_notice(&mut self, text: impl Into<String>) {
+        let text: String = text.into().chars().take(96).collect();
+        self.notice = Some((text, Instant::now() + Duration::from_secs(3)));
+        self.window.request_redraw();
+    }
+
+    fn active_notice(&self) -> Option<&str> {
+        self.notice
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(text, _)| text.as_str())
+    }
+
+    fn toggle_input_lock(&mut self) {
+        self.input_locked = !self.input_locked;
+        let message = if self.input_locked {
+            "Terminal input locked - press Ctrl+Shift+L to unlock"
+        } else {
+            "Terminal input unlocked"
+        };
+        self.set_notice(message);
+    }
+
+    fn set_font_size(&mut self, size: u8) {
+        let size = size.clamp(10, 32);
+        if size == self.settings.font_size {
+            return;
+        }
+        self.settings.font_size = size;
+        self.metric = measure_cell(&self.font[0], f32::from(size));
+        self.glyph_cache.clear();
+        let window_size = self.window.inner_size();
+        self.resize(window_size);
+        self.save_settings();
+        self.set_notice(format!("Font size: {size} pt"));
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            self.window
+                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else {
+            self.window.set_fullscreen(None);
+        }
+        self.set_notice(if self.fullscreen {
+            "Fullscreen on"
+        } else {
+            "Fullscreen off"
+        });
+    }
+
+    fn copy_diagnostics_snapshot(&mut self) {
+        let profile = self.action_shell();
+        let tab_names = self.tab_display_names();
+        let active_name = tab_names
+            .get(self.active_tab)
+            .map(String::as_str)
+            .unwrap_or("terminal");
+        let pane_count: usize = self
+            .tabs
+            .iter()
+            .map(|tab| if tab.right.is_some() { 2 } else { 1 })
+            .sum();
+        let snapshot = format!(
+            "RusmuX diagnostics\nversion: {}\nplatform: {}/{}\nshell: {}\nrenderer: {}\ntabs: {} (panes: {})\nactive: {} ({})\ntheme: {}\nfont_size: {} pt\nlocal_history: {}\ninput_locked: {}\nworkspace_restore: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            profile.kind.label(),
+            self.renderer.status_label(),
+            self.tabs.len(),
+            pane_count,
+            active_name,
+            if self.active_right_pane {
+                "right pane"
+            } else {
+                "left pane"
+            },
+            self.settings.theme_name(),
+            self.settings.font_size,
+            if self.settings.local_history_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            if self.input_locked { "yes" } else { "no" },
+            if self.workspace_restore_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        );
+        match self.clipboard.as_mut().map(|clip| clip.set_text(snapshot)) {
+            Some(Ok(())) => self.set_notice("Diagnostics snapshot copied to clipboard"),
+            _ => self.set_notice("Clipboard unavailable - diagnostics not copied"),
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        if self.input_locked {
+            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
+            return;
+        }
+        let Some(text) = self
+            .clipboard
+            .as_mut()
+            .and_then(|clip| clip.get_text().ok())
+        else {
+            self.set_notice("Clipboard has no text");
+            return;
+        };
+        if is_multiline_paste(&text) {
+            self.pending_paste = Some(text);
+        } else {
+            self.send_paste(&text);
+            self.set_notice("Pasted from clipboard");
+        }
+        self.window.request_redraw();
+    }
+
+    fn scroll_terminal(&mut self, target: i32) {
+        let terminal = self.active_terminal_mut();
+        let max = terminal.parser.screen().scrollback_len() as i32;
+        terminal.scroll = target.clamp(0, max);
+        terminal
+            .parser
+            .screen_mut()
+            .set_scrollback(terminal.scroll as usize);
+        self.window.request_redraw();
+    }
+
+    fn handle_link_prompt_key(&mut self, event: &KeyEvent) {
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.link_prompt = None,
+            Key::Named(NamedKey::Enter) => {
+                if let Some(uri) = self.link_prompt.take()
+                    && let Some(validated) = validate_hyperlink_uri(uri.as_bytes())
+                    && let Err(err) = open_hyperlink(&validated)
+                {
+                    eprintln!("rusmux: could not open hyperlink: {err:#}");
+                    self.set_notice("Could not open link in the system browser");
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn handle_help_key(&mut self, event: &KeyEvent) {
+        let total = if self.help_panel == Some(0) {
+            SHORTCUT_HELP.len()
+        } else {
+            ABOUT_LINES.len()
+        };
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => self.help_panel = None,
+            Key::Named(NamedKey::ArrowUp) => self.help_scroll = self.help_scroll.saturating_sub(1),
+            Key::Named(NamedKey::ArrowDown) => {
+                self.help_scroll = (self.help_scroll + 1).min(total.saturating_sub(1))
+            }
+            Key::Named(NamedKey::PageUp) => self.help_scroll = self.help_scroll.saturating_sub(6),
+            Key::Named(NamedKey::PageDown) => {
+                self.help_scroll = (self.help_scroll + 6).min(total.saturating_sub(1))
+            }
+            Key::Named(NamedKey::Home) => self.help_scroll = 0,
+            Key::Named(NamedKey::End) => self.help_scroll = total.saturating_sub(1),
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn filtered_palette_actions(&self) -> Vec<usize> {
+        let terms: Vec<String> = self
+            .palette_query
+            .split_whitespace()
+            .map(|term| term.to_ascii_lowercase())
+            .collect();
+        actions::QUICK_ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    action.title,
+                    action.group_label(),
+                    action.unix_command,
+                    action.windows_command
+                )
+                .to_ascii_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        self.open_menu = None;
+        match action {
+            MenuAction::NewTab => {
+                if let Err(err) = self.open_tab(None, Vec::new(), None) {
+                    eprintln!("rusmux: could not open tab: {err:#}");
+                }
+            }
+            MenuAction::CloseTab => self.close_active_tab(),
+            MenuAction::RenameTab => {
+                self.rename_input = Some(self.tab_base_title(self.active_tab));
+            }
+            MenuAction::NewWindow => {
+                if let Err(err) = self.open_window() {
+                    eprintln!("rusmux: could not open window: {err:#}");
+                }
+            }
+            MenuAction::Quit => self.should_exit = true,
+            MenuAction::SplitPane => {
+                if let Err(err) = self.split_active_tab() {
+                    eprintln!("rusmux: could not split tab: {err:#}");
+                }
+            }
+            MenuAction::FocusPane => self.focus_other_pane(),
+            MenuAction::Palette => {
+                self.palette_open = true;
+                self.palette_selection = 0;
+                self.palette_query.clear();
+            }
+            MenuAction::SessionHistory => self.open_history_search(),
+            MenuAction::Copy => {
+                if !self.copy_selection_to_clipboard() {
+                    self.set_notice("Select terminal text to copy");
+                }
+            }
+            MenuAction::Paste => self.paste_from_clipboard(),
+            MenuAction::Find => {
+                self.search_query = Some(String::new());
+                self.search_matches.clear();
+                self.search_selection = 0;
+                self.search_match_row = None;
+                self.search_performed = false;
+            }
+            MenuAction::CopyDiagnostics => self.copy_diagnostics_snapshot(),
+            MenuAction::Settings => self.settings_open = true,
+            MenuAction::ResourceMonitor => {
+                self.resource_panel_open = true;
+                self.resource_selection = 0;
+                self.resource_sampled_at = None;
+            }
+            MenuAction::ToggleInputLock => self.toggle_input_lock(),
+            MenuAction::ToggleFullscreen => self.toggle_fullscreen(),
+            MenuAction::ToggleBanner => {
+                let show = !self.banner_visible && self.active_overlay().is_none();
+                if show {
+                    self.banner = banner::SessionBanner::new(self.banner.shell.clone());
+                }
+                self.banner_visible = show;
+            }
+            MenuAction::Shortcuts => {
+                self.help_panel = Some(0);
+                self.help_scroll = 0;
+            }
+            MenuAction::CommandBlocks => self.command_blocks_open = true,
+            MenuAction::About => {
+                self.help_panel = Some(1);
+                self.help_scroll = 0;
+            }
+        }
+        self.window.request_redraw();
+    }
+
     fn active_terminal(&self) -> &Terminal {
         let tab = &self.tabs[self.active_tab];
         if self.active_right_pane
@@ -2388,13 +3138,11 @@ impl App {
     }
 
     fn commit_ime_text(&mut self, text: &str) {
-        if self.pending_paste.is_some()
-            || self.settings_open
-            || self.resource_panel_open
-            || self.command_blocks_open
-            || self.history_search_query.is_some()
-            || self.palette_open
-        {
+        if self.active_overlay().is_some() {
+            return;
+        }
+        if self.input_locked {
+            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
             return;
         }
         if let Some(input) = &mut self.rename_input {
@@ -2431,8 +3179,7 @@ impl App {
     }
 
     fn first_visible_tab(&self, width: u32) -> usize {
-        let capacity =
-            (width.saturating_sub(MENU_BAR_WIDTH + TAB_CONTROLS_WIDTH) / TAB_WIDTH).max(1) as usize;
+        let capacity = self.top_bar(width).capacity;
         self.active_tab.saturating_add(1).saturating_sub(capacity)
     }
 
@@ -2446,7 +3193,12 @@ impl App {
             bail!("this window already has the maximum of {MAX_TERMINAL_TABS} tabs");
         }
         let size = self.window.inner_size();
-        let (cols, rows) = grid_size(size, self.metric, self.padding());
+        let (cols, rows) = grid_size(
+            size,
+            self.metric,
+            self.padding(),
+            self.settings.show_scrollbar,
+        );
         let program = program.map(resolve_program);
         let explicit_title = title.and_then(|title| normalize_tab_name(&title));
         let tab_title = explicit_title
@@ -2554,6 +3306,7 @@ impl App {
             PhysicalSize::new(pane_width, size.height),
             self.metric,
             self.padding(),
+            self.settings.show_scrollbar,
         );
         let command = Args {
             shell: self.default_shell.clone(),
@@ -2599,6 +3352,21 @@ impl App {
             self.selecting = false;
             self.resume_focused_output();
             self.apply_efficiency_policy();
+            self.update_window_title();
+            self.save_workspace();
+            self.window.request_redraw();
+        }
+    }
+
+    fn move_active_tab(&mut self, delta: i32) {
+        let last = self.tabs.len().saturating_sub(1);
+        if last == 0 {
+            return;
+        }
+        let destination = (self.active_tab as i32 + delta).clamp(0, last as i32) as usize;
+        if destination != self.active_tab {
+            self.tabs.swap(self.active_tab, destination);
+            self.active_tab = destination;
             self.update_window_title();
             self.save_workspace();
             self.window.request_redraw();
@@ -2891,7 +3659,11 @@ impl App {
             Key::Named(NamedKey::Escape) => self.pending_paste = None,
             Key::Named(NamedKey::Enter) => {
                 if let Some(text) = self.pending_paste.take() {
-                    self.send_paste(&text);
+                    if self.input_locked {
+                        self.set_notice("Input is locked - paste cancelled");
+                    } else {
+                        self.send_paste(&text);
+                    }
                 }
             }
             _ => {}
@@ -3100,9 +3872,14 @@ impl App {
             .parser
             .screen()
             .contents_between(a.0, a.1, b.0, b.1);
-        self.clipboard
+        let copied = self
+            .clipboard
             .as_mut()
-            .is_some_and(|clip| clip.set_text(text).is_ok())
+            .is_some_and(|clip| clip.set_text(text).is_ok());
+        if copied {
+            self.set_notice("Selection copied to clipboard");
+        }
+        copied
     }
 
     fn adjust_setting(&mut self, direction: i8) {
@@ -3317,22 +4094,19 @@ impl App {
     }
 
     fn action_shell(&self) -> shell::ShellProfile {
-        self.default_shell
+        let profile = self
+            .default_shell
             .as_ref()
             .map(|program| shell::ShellProfile::new(program.clone()))
-            .unwrap_or_else(shell::detect)
+            .unwrap_or_else(shell::detect);
+        if cfg!(windows) && profile.kind == shell::ShellKind::Cmd {
+            return shell::ShellProfile::new("powershell.exe");
+        }
+        profile
     }
 
     fn modal_overlay_open(&self) -> bool {
-        self.settings_open
-            || self.help_panel.is_some()
-            || self.palette_open
-            || self.command_blocks_open
-            || self.resource_panel_open
-            || self.history_search_query.is_some()
-            || self.search_query.is_some()
-            || self.pending_paste.is_some()
-            || self.rename_input.is_some()
+        self.active_overlay().is_some()
     }
 
     fn pointer_in_active_terminal(&self) -> bool {
@@ -3364,6 +4138,9 @@ impl App {
     }
 
     fn send_mouse_report(&mut self, code: u8, release: bool) -> bool {
+        if self.input_locked {
+            return false;
+        }
         let (mode, encoding) = self.mouse_protocol();
         if mode == MouseProtocolMode::None {
             return false;
@@ -3416,6 +4193,8 @@ impl App {
         if event.state != ElementState::Pressed {
             return true;
         }
+        let matches = self.filtered_palette_actions();
+        self.palette_selection = self.palette_selection.min(matches.len().saturating_sub(1));
         match event.logical_key {
             Key::Named(NamedKey::Escape) => self.palette_open = false,
             Key::Named(NamedKey::ArrowUp) => {
@@ -3423,18 +4202,37 @@ impl App {
             }
             Key::Named(NamedKey::ArrowDown) => {
                 self.palette_selection =
-                    (self.palette_selection + 1).min(actions::QUICK_ACTIONS.len() - 1)
+                    (self.palette_selection + 1).min(matches.len().saturating_sub(1))
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.palette_selection = self.palette_selection.saturating_sub(6)
+            }
+            Key::Named(NamedKey::PageDown) => {
+                self.palette_selection =
+                    (self.palette_selection + 6).min(matches.len().saturating_sub(1))
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.palette_query.pop();
+                self.palette_selection = 0;
             }
             Key::Named(NamedKey::Enter) => {
-                let action = &actions::QUICK_ACTIONS[self.palette_selection];
-                let runner = self.action_shell();
-                let args = runner.command_args(action.command_for(runner.kind));
-                let result =
-                    self.open_tab(Some(runner.program), args, Some(action.title.to_owned()));
-                if let Err(err) = result {
-                    eprintln!("rusmux: could not start task: {err:#}");
+                if let Some(&index) = matches.get(self.palette_selection) {
+                    let action = &actions::QUICK_ACTIONS[index];
+                    let runner = self.action_shell();
+                    let args = runner.command_args(action.command_for(runner.kind));
+                    let result =
+                        self.open_tab(Some(runner.program), args, Some(action.title.to_owned()));
+                    if let Err(err) = result {
+                        eprintln!("rusmux: could not start task: {err:#}");
+                    }
+                    self.palette_open = false;
                 }
-                self.palette_open = false;
+            }
+            Key::Character(ref text)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                append_sanitized_text(&mut self.palette_query, text, 64);
+                self.palette_selection = 0;
             }
             _ => return true,
         }
@@ -3487,6 +4285,9 @@ impl App {
     }
 
     fn write_input(&mut self, bytes: &[u8]) {
+        if self.input_locked {
+            return;
+        }
         if let Err(err) = self
             .active_terminal_mut()
             .writer
@@ -3501,6 +4302,10 @@ impl App {
     }
 
     fn send_paste(&mut self, text: &str) {
+        if self.input_locked {
+            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
+            return;
+        }
         let bracketed = self.active_terminal().parser.screen().bracketed_paste();
         let text = sanitize_paste_text(text);
         if bracketed {
@@ -3516,102 +4321,241 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        if self.banner_visible {
-            self.banner_visible = false;
-            self.window.request_redraw();
-        }
         let ctrl = self.modifiers.control_key();
         let super_key = self.modifiers.super_key();
         let command_mod = ctrl || super_key;
         let shift = self.modifiers.shift_key();
-        if self.history_search_query.is_some() {
-            self.handle_history_search_key(&event);
-            return;
-        }
-        if self.search_query.is_some() {
-            self.handle_search_key(&event);
-            return;
-        }
-        if self.pending_paste.is_some() {
-            self.handle_paste_confirmation_key(&event);
-            return;
-        }
-        if self.rename_input.is_some() {
-            self.handle_tab_rename_key(&event);
-            return;
-        }
-        if self.settings_open {
-            self.handle_settings_key(&event);
-            return;
-        }
-        if self.resource_panel_open {
-            self.handle_resource_key(&event);
-            return;
-        }
-        if self.command_blocks_open {
+        if self.open_menu.is_some() {
             if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                self.command_blocks_open = false;
+                self.open_menu = None;
                 self.window.request_redraw();
+                return;
             }
+            self.open_menu = None;
+            self.window.request_redraw();
+        }
+        if self.banner_visible {
+            self.banner_visible = false;
+            self.window.request_redraw();
             return;
         }
-        if self.help_panel.is_some() {
-            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                self.help_panel = None;
-                self.window.request_redraw();
+        match self.active_overlay() {
+            Some(OverlayKind::LinkPrompt) => {
+                self.handle_link_prompt_key(&event);
+                return;
             }
-            return;
-        }
-        if self.palette_open {
-            self.handle_palette_key(&event);
-            return;
+            Some(OverlayKind::HistorySearch) => {
+                self.handle_history_search_key(&event);
+                return;
+            }
+            Some(OverlayKind::Search) => {
+                self.handle_search_key(&event);
+                return;
+            }
+            Some(OverlayKind::PendingPaste) => {
+                self.handle_paste_confirmation_key(&event);
+                return;
+            }
+            Some(OverlayKind::Rename) => {
+                self.handle_tab_rename_key(&event);
+                return;
+            }
+            Some(OverlayKind::Settings) => {
+                self.handle_settings_key(&event);
+                return;
+            }
+            Some(OverlayKind::Resource) => {
+                self.handle_resource_key(&event);
+                return;
+            }
+            Some(OverlayKind::CommandBlocks) => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                    self.command_blocks_open = false;
+                    self.window.request_redraw();
+                }
+                return;
+            }
+            Some(OverlayKind::Help) => {
+                self.handle_help_key(&event);
+                return;
+            }
+            Some(OverlayKind::Palette) => {
+                self.handle_palette_key(&event);
+                return;
+            }
+            None => {}
         }
         if !command_mod && !shift && matches!(event.logical_key, Key::Named(NamedKey::F2)) {
             self.rename_input = Some(self.tab_base_title(self.active_tab));
             self.window.request_redraw();
             return;
         }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("f"))
-        {
-            self.search_query = Some(String::new());
-            self.search_matches.clear();
-            self.search_selection = 0;
-            self.search_match_row = None;
-            self.search_performed = false;
+        if !command_mod && !shift && matches!(event.logical_key, Key::Named(NamedKey::F1)) {
+            self.help_panel = Some(0);
+            self.help_scroll = 0;
             self.window.request_redraw();
             return;
         }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
-        {
-            self.command_blocks_open = true;
-            self.window.request_redraw();
+        if !command_mod && !shift && matches!(event.logical_key, Key::Named(NamedKey::F11)) {
+            self.toggle_fullscreen();
             return;
         }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("h"))
-        {
-            self.open_history_search();
-            self.window.request_redraw();
-            return;
-        }
-        if command_mod && matches!(event.logical_key, Key::Character(ref c) if c == ",") {
-            self.settings_open = true;
-            self.window.request_redraw();
-            return;
-        }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("p"))
-        {
-            self.palette_open = true;
-            self.palette_selection = 0;
-            self.window.request_redraw();
-            return;
+        if command_mod && shift {
+            if matches!(event.logical_key, Key::Named(NamedKey::Backspace)) {
+                self.set_font_size(self.default_font_size);
+                return;
+            }
+            match &event.logical_key {
+                Key::Named(NamedKey::F11) => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    let last = self.tabs.len().saturating_sub(1);
+                    self.activate_tab((self.active_tab + last) % self.tabs.len());
+                    return;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.activate_tab((self.active_tab + 1) % self.tabs.len());
+                    return;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    let target = self.active_terminal().scroll + 1;
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let target = self.active_terminal().scroll - 1;
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    let terminal = self.active_terminal();
+                    let target = terminal.scroll + i32::from(terminal.rows);
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    let terminal = self.active_terminal();
+                    let target = terminal.scroll - i32::from(terminal.rows);
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::Home) => {
+                    let max = self.active_terminal().parser.screen().scrollback_len() as i32;
+                    self.scroll_terminal(max);
+                    return;
+                }
+                Key::Named(NamedKey::End) => {
+                    self.scroll_terminal(0);
+                    return;
+                }
+                Key::Character(c) if c == "," || c == "<" => {
+                    self.move_active_tab(-1);
+                    return;
+                }
+                Key::Character(c) if c == "." || c == ">" => {
+                    self.move_active_tab(1);
+                    return;
+                }
+                Key::Character(c) if c == "/" || c == "?" => {
+                    self.search_query = Some(String::new());
+                    self.search_matches.clear();
+                    self.search_selection = 0;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                    self.search_query = Some(String::new());
+                    self.search_matches.clear();
+                    self.search_selection = 0;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("b") => {
+                    self.command_blocks_open = true;
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("h") => {
+                    self.open_history_search();
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
+                    self.palette_open = true;
+                    self.palette_selection = 0;
+                    self.palette_query.clear();
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                    if self.modifiers.alt_key() {
+                        self.rename_input = Some(self.tab_base_title(self.active_tab));
+                        self.window.request_redraw();
+                    } else if let Err(err) = self.open_tab(None, Vec::new(), None) {
+                        eprintln!("rusmux: could not open tab: {err:#}");
+                    }
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                    if let Err(err) = self.split_active_tab() {
+                        eprintln!("rusmux: could not split tab: {err:#}");
+                    }
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("w") || c.eq_ignore_ascii_case("q") => {
+                    self.close_active_tab();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("n") => {
+                    if let Err(err) = self.open_window() {
+                        eprintln!("rusmux: could not open window: {err:#}");
+                    }
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                    if !self.copy_selection_to_clipboard() {
+                        self.set_notice("Select terminal text to copy");
+                    }
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                    self.paste_from_clipboard();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("i") => {
+                    self.copy_diagnostics_snapshot();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("l") => {
+                    self.toggle_input_lock();
+                    return;
+                }
+                Key::Character(c) if c == "=" || c == "+" => {
+                    self.set_font_size(self.settings.font_size.saturating_add(1));
+                    return;
+                }
+                Key::Character(c) if c == "-" || c == "_" => {
+                    self.set_font_size(self.settings.font_size.saturating_sub(1));
+                    return;
+                }
+                Key::Character(c) if c == "0" || c == ")" => {
+                    self.set_font_size(self.default_font_size);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Err(err) = self.open_window() {
+                        eprintln!("rusmux: could not open window: {err:#}");
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if cfg!(windows)
             && command_mod
@@ -3624,46 +4568,9 @@ impl App {
             self.window.request_redraw();
             return;
         }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("t"))
-        {
-            if let Err(err) = self.open_tab(None, Vec::new(), None) {
-                eprintln!("rusmux: could not open tab: {err:#}");
-            }
-            return;
-        }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("d"))
-        {
-            if let Err(err) = self.split_active_tab() {
-                eprintln!("rusmux: could not split tab: {err:#}");
-            }
-            return;
-        }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("w"))
-        {
-            self.close_active_tab();
-            return;
-        }
-        // Match kitty's familiar close-tab binding while retaining Ctrl/Cmd+Shift+W.
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("q"))
-        {
-            self.close_active_tab();
-            return;
-        }
-        if command_mod
-            && shift
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("n"))
-        {
-            if let Err(err) = self.open_window() {
-                eprintln!("rusmux: could not open window: {err:#}");
-            }
+        if command_mod && !shift && matches!(event.logical_key, Key::Character(ref c) if c == ",") {
+            self.settings_open = true;
+            self.window.request_redraw();
             return;
         }
         if command_mod && matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
@@ -3680,27 +4587,58 @@ impl App {
             self.focus_other_pane();
             return;
         }
-        if (ctrl || super_key)
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("c"))
-            && self.selection_start.is_some()
-            && self.selection_end.is_some()
-        {
-            self.copy_selection_to_clipboard();
+        let copy_shortcut = (command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("c")))
+            || (super_key
+                && !ctrl
+                && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("c")))
+            || (ctrl && matches!(event.logical_key, Key::Named(NamedKey::Insert)));
+        if copy_shortcut {
+            if !self.copy_selection_to_clipboard() {
+                self.set_notice("Select terminal text to copy");
+            }
             return;
         }
-        if (ctrl || super_key)
-            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v"))
-            && let Some(text) = self
-                .clipboard
-                .as_mut()
-                .and_then(|clip| clip.get_text().ok())
-        {
-            if is_multiline_paste(&text) {
-                self.pending_paste = Some(text);
-                self.window.request_redraw();
-            } else {
-                self.send_paste(&text);
+        let paste_shortcut = (command_mod
+            && shift
+            && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v")))
+            || (super_key
+                && !ctrl
+                && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v")))
+            || (shift && matches!(event.logical_key, Key::Named(NamedKey::Insert)));
+        if paste_shortcut {
+            self.paste_from_clipboard();
+            return;
+        }
+        if !command_mod && shift {
+            match event.logical_key {
+                Key::Named(NamedKey::PageUp) => {
+                    let terminal = self.active_terminal();
+                    let target = terminal.scroll + i32::from(terminal.rows);
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    let terminal = self.active_terminal();
+                    let target = terminal.scroll - i32::from(terminal.rows);
+                    self.scroll_terminal(target);
+                    return;
+                }
+                Key::Named(NamedKey::Home) => {
+                    let max = self.active_terminal().parser.screen().scrollback_len() as i32;
+                    self.scroll_terminal(max);
+                    return;
+                }
+                Key::Named(NamedKey::End) => {
+                    self.scroll_terminal(0);
+                    return;
+                }
+                _ => {}
             }
+        }
+        if self.input_locked {
+            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
             return;
         }
         if ctrl
@@ -3758,12 +4696,23 @@ impl App {
                     PhysicalSize::new(split_left_width(size.width, tab.split_ratio), size.height);
                 let right_size =
                     PhysicalSize::new(split_right_width(size.width, tab.split_ratio), size.height);
-                let (left_cols, left_rows) = grid_size(left_size, self.metric, padding);
-                let (right_cols, right_rows) = grid_size(right_size, self.metric, padding);
+                let (left_cols, left_rows) = grid_size(
+                    left_size,
+                    self.metric,
+                    padding,
+                    self.settings.show_scrollbar,
+                );
+                let (right_cols, right_rows) = grid_size(
+                    right_size,
+                    self.metric,
+                    padding,
+                    self.settings.show_scrollbar,
+                );
                 resize_terminal(&mut tab.terminal, left_cols, left_rows, left_size);
                 resize_terminal(&mut right.terminal, right_cols, right_rows, right_size);
             } else {
-                let (cols, rows) = grid_size(size, self.metric, padding);
+                let (cols, rows) =
+                    grid_size(size, self.metric, padding, self.settings.show_scrollbar);
                 resize_terminal(&mut tab.terminal, cols, rows, size);
             }
         }
@@ -3813,13 +4762,24 @@ impl App {
         } else {
             Vec::new()
         };
+        let palette_matches = if self.palette_open {
+            self.filtered_palette_actions()
+        } else {
+            Vec::new()
+        };
         let padding = self.padding();
         let show_scrollbar = self.settings.show_scrollbar;
         let cursor_shape = self.settings.cursor_shape;
-        let banner_visible = self.banner_visible && !self.modal_overlay_open();
+        let overlay = self.active_overlay();
+        let banner_visible = self.banner_visible && overlay.is_none();
         let tab_names = self.tab_display_names();
-        let tab_label_chars =
-            ((TAB_WIDTH.saturating_sub(24)) / self.metric.width.max(1)).max(1) as usize;
+        let bar = self.top_bar(size.width);
+        let ui_font_size = f32::from(self.settings.font_size).clamp(11.0, 15.0);
+        let ui_metric = measure_cell(&self.font[0], ui_font_size);
+        let banner_font_size = f32::from(self.settings.font_size).clamp(11.0, 16.0);
+        let banner_metric = measure_cell(&self.font[0], banner_font_size);
+        let notice_text = self.active_notice().map(str::to_owned);
+        let renderer_label = self.renderer.status_label();
         let pixel_count = (size.width as usize)
             .checked_mul(size.height as usize)
             .context("window framebuffer dimensions overflow")?;
@@ -3830,112 +4790,226 @@ impl App {
             bail!("window framebuffer exceeds the 256 MiB safety limit");
         }
         let visible_start = self.first_visible_tab(size.width);
-        let visible_count = (size
-            .width
-            .saturating_sub(MENU_BAR_WIDTH + TAB_CONTROLS_WIDTH)
-            / TAB_WIDTH)
-            .max(1) as usize;
+        let visible_count = self
+            .tabs
+            .len()
+            .saturating_sub(visible_start)
+            .min(bar.capacity);
         self.framebuffer.resize(pixel_count, 0);
         let buffer = &mut self.framebuffer;
         let (background, foreground, accent) = self.settings.colors();
         buffer.fill(background);
-        fill_rect(
-            buffer,
-            size.width,
-            size.height,
-            0,
-            0,
-            size.width,
-            TAB_BAR_HEIGHT,
-            0x0018_1A24,
-        );
-        for (index, name) in tab_names
-            .iter()
-            .enumerate()
-            .skip(visible_start)
-            .take(visible_count)
         {
-            let x = MENU_BAR_WIDTH + (index - visible_start) as u32 * TAB_WIDTH;
-            let tab_bg = if index == self.active_tab {
-                0x0024_2734
-            } else {
-                0x0018_1A24
-            };
+            let _top_clip = ClipGuard::new(Rect::new(0, 0, size.width, TAB_BAR_HEIGHT));
             fill_rect(
                 buffer,
                 size.width,
                 size.height,
-                x,
                 0,
-                TAB_WIDTH.saturating_sub(2),
-                TAB_BAR_HEIGHT,
-                tab_bg,
+                0,
+                size.width,
+                MENU_BAR_HEIGHT,
+                0x0013_151E,
             );
-            let label: String = name.chars().take(tab_label_chars).collect();
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
+            fill_rect(
                 buffer,
                 size.width,
                 size.height,
-                x + 12,
-                7,
-                &label,
-                self.metric,
-                f32::from(self.settings.font_size),
-                if index == self.active_tab {
-                    foreground
-                } else {
-                    0x008F_93A2
-                },
+                0,
+                MENU_BAR_HEIGHT,
+                size.width,
+                TAB_ROW_HEIGHT,
+                0x0018_1A24,
             );
-            if index == self.active_tab {
-                fill_rect(
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                0,
+                MENU_BAR_HEIGHT.saturating_sub(1),
+                size.width,
+                1,
+                0x002B_3042,
+            );
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                0,
+                TAB_BAR_HEIGHT.saturating_sub(1),
+                size.width,
+                1,
+                0x002B_3042,
+            );
+            for (index, menu) in MENUS.iter().enumerate() {
+                let rect = Rect::new(bar.menu_x[index], 0, bar.menu_w[index], MENU_BAR_HEIGHT);
+                let _menu_clip = ClipGuard::new(rect);
+                let active = self.open_menu == Some(index);
+                if active {
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        rect.x,
+                        0,
+                        rect.w,
+                        MENU_BAR_HEIGHT,
+                        0x0024_2734,
+                    );
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        rect.x,
+                        MENU_BAR_HEIGHT.saturating_sub(2),
+                        rect.w,
+                        2,
+                        accent,
+                    );
+                }
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
                     buffer,
                     size.width,
                     size.height,
-                    x,
-                    TAB_BAR_HEIGHT - 2,
-                    TAB_WIDTH.saturating_sub(2),
-                    2,
-                    accent,
+                    rect.x + 10,
+                    (MENU_BAR_HEIGHT.saturating_sub(bar.metric.height)) / 2,
+                    &fit_text(menu.title, rect.w.saturating_sub(20), bar.metric),
+                    bar.metric,
+                    bar.font_size,
+                    if active { foreground } else { 0x00B8_BECD },
                 );
             }
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                x + TAB_WIDTH - 25,
-                7,
-                "×",
-                self.metric,
-                f32::from(self.settings.font_size),
-                if index == self.active_tab {
-                    foreground
-                } else {
-                    0x008F_93A2
-                },
-            );
-        }
-        let menu_titles = ["Session", "Actions", "Edit", "View", "Help"];
-        for (index, title) in menu_titles.iter().enumerate() {
-            let x = index as u32 * 60;
-            if self.open_menu == Some(index) {
+            if let Some(status_rect) = bar.status {
+                let _status_clip = ClipGuard::new(status_rect);
                 fill_rect(
                     buffer,
                     size.width,
                     size.height,
-                    x,
-                    0,
-                    60,
-                    TAB_BAR_HEIGHT,
+                    status_rect.x,
+                    status_rect.y,
+                    status_rect.w,
+                    status_rect.h,
                     0x0024_2734,
                 );
+                let (status_text, status_color) = if self.input_locked {
+                    ("INPUT LOCKED".to_owned(), 0x00FF_C266)
+                } else if let Some(notice) = &notice_text {
+                    (notice.clone(), 0x00FF_D166)
+                } else {
+                    (renderer_label.to_owned(), 0x008F_93A2)
+                };
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    status_rect.x + 8,
+                    status_rect.y + (status_rect.h.saturating_sub(bar.metric.height)) / 2,
+                    &fit_text(&status_text, status_rect.w.saturating_sub(16), bar.metric),
+                    bar.metric,
+                    bar.font_size,
+                    status_color,
+                );
             }
+            for (index, name) in tab_names
+                .iter()
+                .enumerate()
+                .skip(visible_start)
+                .take(visible_count)
+            {
+                let x = bar.tabs_x + (index - visible_start) as u32 * bar.tab_width;
+                let tab_rect = Rect::new(
+                    x,
+                    MENU_BAR_HEIGHT,
+                    bar.tab_width.saturating_sub(2),
+                    TAB_ROW_HEIGHT,
+                );
+                let _tab_clip = ClipGuard::new(tab_rect);
+                let active = index == self.active_tab;
+                let tab_bg = if active { 0x0024_2734 } else { 0x0018_1A24 };
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    tab_rect.x,
+                    MENU_BAR_HEIGHT,
+                    tab_rect.w,
+                    TAB_ROW_HEIGHT,
+                    tab_bg,
+                );
+                let close_x = tab_rect.right().saturating_sub(TAB_CLOSE_WIDTH);
+                let close_rect =
+                    Rect::new(close_x, MENU_BAR_HEIGHT, TAB_CLOSE_WIDTH, TAB_ROW_HEIGHT);
+                let label_width = close_x.saturating_sub(tab_rect.x).saturating_sub(14);
+                let text_y =
+                    MENU_BAR_HEIGHT + (TAB_ROW_HEIGHT.saturating_sub(bar.metric.height)) / 2;
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    tab_rect.x + 10,
+                    text_y,
+                    &fit_text(name, label_width, bar.metric),
+                    bar.metric,
+                    bar.font_size,
+                    if active { foreground } else { 0x008F_93A2 },
+                );
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    close_x,
+                    MENU_BAR_HEIGHT + 7,
+                    close_rect.w,
+                    TAB_ROW_HEIGHT.saturating_sub(14),
+                    if active { 0x0030_3546 } else { 0x001F_2430 },
+                );
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    close_x + (close_rect.w.saturating_sub(bar.metric.width)) / 2,
+                    text_y,
+                    "x",
+                    bar.metric,
+                    bar.font_size,
+                    if active { foreground } else { 0x008F_93A2 },
+                );
+                if active {
+                    fill_rect(
+                        buffer,
+                        size.width,
+                        size.height,
+                        tab_rect.x,
+                        TAB_BAR_HEIGHT.saturating_sub(2),
+                        tab_rect.w,
+                        2,
+                        accent,
+                    );
+                }
+            }
+            let _plus_clip = ClipGuard::new(bar.plus);
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                bar.plus.x,
+                bar.plus.y,
+                bar.plus.w,
+                bar.plus.h,
+                0x0024_2734,
+            );
             draw_text(
                 &self.font,
                 &mut self.scale_context,
@@ -3943,52 +5017,14 @@ impl App {
                 buffer,
                 size.width,
                 size.height,
-                x + 5,
-                9,
-                title,
-                self.metric,
-                f32::from(self.settings.font_size).min(13.0),
+                bar.plus.x + bar.plus.w.saturating_sub(bar.metric.width) / 2,
+                bar.plus.y + bar.plus.h.saturating_sub(bar.metric.height) / 2,
+                "+",
+                bar.metric,
+                bar.font_size,
                 foreground,
             );
         }
-        fill_rect(
-            buffer,
-            size.width,
-            size.height,
-            size.width.saturating_sub(80),
-            5,
-            42,
-            TAB_BAR_HEIGHT.saturating_sub(10),
-            0x0024_2734,
-        );
-        draw_text(
-            &self.font,
-            &mut self.scale_context,
-            &mut self.glyph_cache,
-            buffer,
-            size.width,
-            size.height,
-            size.width.saturating_sub(72),
-            7,
-            self.renderer.status_label(),
-            self.metric,
-            f32::from(self.settings.font_size),
-            0x008F_93A2,
-        );
-        draw_text(
-            &self.font,
-            &mut self.scale_context,
-            &mut self.glyph_cache,
-            buffer,
-            size.width,
-            size.height,
-            size.width.saturating_sub(26),
-            7,
-            "+",
-            self.metric,
-            f32::from(self.settings.font_size),
-            foreground,
-        );
         let tab = &self.tabs[self.active_tab];
         let (left_origin, pane_width) = if tab.right.is_some() {
             (0, split_left_width(size.width, tab.split_ratio))
@@ -4090,7 +5126,48 @@ impl App {
                 );
             }
         }
+        macro_rules! ui_rect {
+            ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr) => {
+                fill_rect(buffer, size.width, size.height, $x, $y, $w, $h, $color)
+            };
+        }
+        macro_rules! ui_text {
+            ($x:expr, $y:expr, $text:expr, $color:expr) => {
+                draw_text(
+                    &self.font,
+                    &mut self.scale_context,
+                    &mut self.glyph_cache,
+                    buffer,
+                    size.width,
+                    size.height,
+                    $x,
+                    $y,
+                    $text,
+                    ui_metric,
+                    ui_font_size,
+                    $color,
+                )
+            };
+        }
         if banner_visible {
+            fill_rect(
+                buffer,
+                size.width,
+                size.height,
+                0,
+                TAB_BAR_HEIGHT,
+                size.width,
+                size.height.saturating_sub(TAB_BAR_HEIGHT),
+                0x0008_0F16,
+            );
+            let banner_details = BannerDetails {
+                local_history: self.settings.local_history_enabled,
+                theme: self.settings.theme_name(),
+                renderer: renderer_label,
+                scrollback: self.settings.scrollback,
+                tab_count: self.tabs.len(),
+                input_locked: self.input_locked,
+            };
             draw_banner(
                 &self.font,
                 &mut self.scale_context,
@@ -4098,44 +5175,45 @@ impl App {
                 buffer,
                 size,
                 &self.banner,
-                self.settings.local_history_enabled,
+                &banner_details,
                 padding,
-                self.metric,
-                f32::from(self.settings.font_size),
+                banner_metric,
+                banner_font_size,
             );
         }
-        if let Some(menu) = self.open_menu {
-            let labels: [&[&str]; 5] = [
-                &["New Tab", "Close Tab", "New Window", "Quit"],
-                &["Split Pane", "Command Palette", "Session History"],
-                &["Copy", "Paste", "Find in Scrollback"],
-                &["Settings", "Resource Monitor", "Toggle Banner"],
-                &["Keyboard Shortcuts", "Command Blocks", "About Rusmux"],
-            ];
-            let x = menu as u32 * 60;
-            let width = 190;
-            let height = labels[menu].len() as u32 * 28;
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                x,
-                TAB_BAR_HEIGHT,
-                width,
-                height,
-                0x0010_1622,
-            );
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                x,
-                TAB_BAR_HEIGHT,
-                width,
+        if overlay.is_none()
+            && let Some(menu) = self.open_menu
+        {
+            let dropdown = menu_dropdown_rect(size, &bar, menu);
+            let _menu_clip = ClipGuard::new(dropdown);
+            ui_rect!(dropdown.x, dropdown.y, dropdown.w, dropdown.h, 0x0010_1622);
+            ui_rect!(dropdown.x, dropdown.y, dropdown.w, 2, accent);
+            ui_rect!(
+                dropdown.x,
+                dropdown.bottom().saturating_sub(1),
+                dropdown.w,
                 1,
-                accent,
+                0x002B_3042
             );
-            for (row, label) in labels[menu].iter().enumerate() {
+            let cursor_x = self.cursor_position.0.max(0.0) as u32;
+            let cursor_y = self.cursor_position.1.max(0.0) as u32;
+            for (row, item) in MENUS[menu].items.iter().enumerate() {
+                let row_rect = Rect::new(
+                    dropdown.x,
+                    dropdown.y + row as u32 * bar.row_height,
+                    dropdown.w,
+                    bar.row_height,
+                );
+                if row_rect.contains(cursor_x, cursor_y) {
+                    ui_rect!(
+                        row_rect.x + 1,
+                        row_rect.y,
+                        row_rect.w.saturating_sub(2),
+                        row_rect.h,
+                        0x0024_2734
+                    );
+                }
+                let text_y = row_rect.y + row_rect.h.saturating_sub(bar.metric.height) / 2;
                 draw_text(
                     &self.font,
                     &mut self.scale_context,
@@ -4143,97 +5221,159 @@ impl App {
                     buffer,
                     size.width,
                     size.height,
-                    x + 12,
-                    TAB_BAR_HEIGHT + row as u32 * 28 + 7,
-                    label,
-                    self.metric,
-                    f32::from(self.settings.font_size),
+                    row_rect.x + 12,
+                    text_y,
+                    &fit_text(item.label, row_rect.w.saturating_sub(110), bar.metric),
+                    bar.metric,
+                    bar.font_size,
                     foreground,
                 );
+                if !item.shortcut.is_empty() {
+                    let shortcut_w =
+                        (item.shortcut.chars().count() as u32).saturating_mul(bar.metric.width);
+                    let shortcut_x = row_rect.right().saturating_sub(12 + shortcut_w);
+                    draw_text(
+                        &self.font,
+                        &mut self.scale_context,
+                        &mut self.glyph_cache,
+                        buffer,
+                        size.width,
+                        size.height,
+                        shortcut_x,
+                        text_y,
+                        &fit_text(item.shortcut, shortcut_w, bar.metric),
+                        bar.metric,
+                        bar.font_size,
+                        0x008F_93A2,
+                    );
+                }
             }
         }
-        if let Some(panel) = self.help_panel {
-            let (title, lines): (&str, &[&str]) = if panel == 0 {
-                (
-                    "Keyboard Shortcuts",
-                    &[
-                        "Ctrl/Cmd+Shift+T  New tab",
-                        "Ctrl/Cmd+Shift+Q  Close tab",
-                        "Ctrl/Cmd+Shift+D  Split pane",
-                        "Ctrl/Cmd+Tab      Next tab",
-                        "F2                Rename tab",
-                        "Ctrl/Cmd+Shift+F  Search scrollback",
-                        "Ctrl/Cmd+Shift+P  Command palette",
-                        "Escape            Close this panel",
-                    ],
+        if overlay.is_some() {
+            dim_rect(
+                buffer,
+                size.width,
+                size.height,
+                Rect::new(
+                    0,
+                    TAB_BAR_HEIGHT,
+                    size.width,
+                    size.height.saturating_sub(TAB_BAR_HEIGHT),
+                ),
+                120,
+            );
+        }
+        if overlay == Some(OverlayKind::Help)
+            && let Some(panel) = self.help_panel
+        {
+            let title = if panel == 0 {
+                "Keyboard Shortcuts"
+            } else {
+                "About RusmuX"
+            };
+            let row_h = (ui_metric.height + 10).max(26);
+            let total_rows = if panel == 0 {
+                SHORTCUT_HELP.len()
+            } else {
+                ABOUT_LINES.len()
+            };
+            let desired_h = 104 + total_rows.min(14) as u32 * row_h;
+            let rect = modal_rect(size, 740, desired_h, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0010_1622);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 20,
+                rect.y + 14,
+                &fit_text(title, rect.w.saturating_sub(40), ui_metric),
+                accent
+            );
+            let header_bottom = rect.y + 14 + ui_metric.height + 10;
+            ui_rect!(
+                rect.x + 16,
+                header_bottom,
+                rect.w.saturating_sub(32),
+                1,
+                0x002B_3042
+            );
+            let footer_y = rect.bottom().saturating_sub(26);
+            let rows_top = header_bottom + 8;
+            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+            let first = self
+                .help_scroll
+                .min(total_rows.saturating_sub(visible_rows));
+            if panel == 0 {
+                let key_col = (rect.w * 48 / 100).max(160);
+                for (offset, &(key, description)) in SHORTCUT_HELP
+                    .iter()
+                    .skip(first)
+                    .take(visible_rows)
+                    .enumerate()
+                {
+                    let y = rows_top + offset as u32 * row_h;
+                    let _row_clip = ClipGuard::new(Rect::new(
+                        rect.x + 16,
+                        y.saturating_sub(2),
+                        rect.w.saturating_sub(32),
+                        row_h,
+                    ));
+                    ui_text!(
+                        rect.x + 20,
+                        y,
+                        &fit_text(key, key_col.saturating_sub(12), ui_metric),
+                        accent
+                    );
+                    ui_text!(
+                        rect.x + 20 + key_col,
+                        y,
+                        &fit_text(
+                            description,
+                            rect.right()
+                                .saturating_sub(24)
+                                .saturating_sub(rect.x + 20 + key_col),
+                            ui_metric,
+                        ),
+                        foreground
+                    );
+                }
+            } else {
+                let max_chars =
+                    (rect.w.saturating_sub(48) / ui_metric.width.max(1)).max(12) as usize;
+                let wrapped: Vec<String> = ABOUT_LINES
+                    .iter()
+                    .flat_map(|line| wrap_text(line, max_chars))
+                    .collect();
+                let start = self
+                    .help_scroll
+                    .min(wrapped.len().saturating_sub(visible_rows));
+                for (offset, line) in wrapped.iter().skip(start).take(visible_rows).enumerate() {
+                    let y = rows_top + offset as u32 * row_h;
+                    let _row_clip = ClipGuard::new(Rect::new(
+                        rect.x + 16,
+                        y.saturating_sub(2),
+                        rect.w.saturating_sub(32),
+                        row_h,
+                    ));
+                    ui_text!(rect.x + 20, y, line, foreground);
+                }
+            }
+            let footer = if total_rows > visible_rows {
+                format!(
+                    "Rows {}–{} of {} · Up/Down scroll · Esc close",
+                    first + 1,
+                    (first + visible_rows).min(total_rows),
+                    total_rows
                 )
             } else {
-                (
-                    "About Rusmux",
-                    &[
-                        "Rusmux terminal emulator",
-                        "Built with Rust",
-                        "Keyboard driven, tabbed terminal",
-                        "Escape closes this panel",
-                    ],
-                )
+                "Esc closes this panel".to_owned()
             };
-            let x = 32;
-            let y = TAB_BAR_HEIGHT + 24;
-            let panel_width = size.width.saturating_sub(64).min(520);
-            let panel_height = 54 + lines.len() as u32 * 25;
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                x,
-                y,
-                panel_width,
-                panel_height,
-                0x0010_1622,
+            ui_text!(
+                rect.x + 20,
+                footer_y,
+                &fit_text(&footer, rect.w.saturating_sub(40), ui_metric),
+                accent
             );
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                x,
-                y,
-                panel_width,
-                2,
-                accent,
-            );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                x + 16,
-                y + 13,
-                title,
-                self.metric,
-                f32::from(self.settings.font_size) + 2.0,
-                foreground,
-            );
-            for (row, line) in lines.iter().enumerate() {
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    x + 16,
-                    y + 42 + row as u32 * 25,
-                    line,
-                    self.metric,
-                    f32::from(self.settings.font_size),
-                    foreground,
-                );
-            }
-        }
-        if self.settings_open {
+        } else if overlay == Some(OverlayKind::Settings) {
             const PANEL_BG: u32 = 0x0010_1622;
             const PANEL_BORDER: u32 = 0x001F_3A4A;
             const PANEL_ACCENT: u32 = 0x0038_E8C8;
@@ -4241,119 +5381,70 @@ impl App {
             const PANEL_LABEL: u32 = 0x00C3_CAD6;
             const PANEL_MUTED: u32 = 0x0091_9AB0;
             const PANEL_SELECTED: u32 = 0x001D_3345;
-            let panel_x = 28;
-            let panel_y = TAB_BAR_HEIGHT + 12;
+            let panel_x = 16;
+            let panel_y = TAB_BAR_HEIGHT + 8;
             let panel_w = size.width.saturating_sub(panel_x * 2);
-            let panel_h = size.height.saturating_sub(panel_y + 12).max(160);
-            let font_size = f32::from(self.settings.font_size);
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
+            let panel_h = size.height.saturating_sub(panel_y + 10);
+            let rect = Rect::new(panel_x, panel_y, panel_w, panel_h);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(panel_x, panel_y, panel_w, panel_h, PANEL_BG);
+            ui_rect!(panel_x, panel_y, panel_w, 2, PANEL_ACCENT);
+            ui_rect!(panel_x, panel_y, 2, panel_h, PANEL_ACCENT);
+            ui_rect!(
+                panel_x + panel_w.saturating_sub(1),
                 panel_y,
-                panel_w,
+                1,
                 panel_h,
-                PANEL_BG,
+                PANEL_BORDER
             );
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
+            ui_rect!(
                 panel_x,
-                panel_y,
+                panel_y + panel_h.saturating_sub(1),
                 panel_w,
-                panel_h.min(2),
-                PANEL_ACCENT,
+                1,
+                PANEL_BORDER
             );
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y,
-                2,
-                panel_h,
-                PANEL_ACCENT,
-            );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
+            ui_text!(
                 panel_x + 24,
                 panel_y + 12,
-                "Preferences // RusmuX",
-                self.metric,
-                font_size,
-                PANEL_ACCENT,
+                &fit_text(
+                    "Preferences // RusmuX",
+                    panel_w.saturating_sub(164),
+                    ui_metric
+                ),
+                PANEL_ACCENT
             );
-            let title_chars = "Preferences // RusmuX".chars().count() as u32;
-            let subtitle = "Kitty-style window and terminal options";
-            let subtitle_x = panel_x + 24 + title_chars * self.metric.width + 26;
-            let subtitle_room = panel_x + panel_w.saturating_sub(96);
-            if subtitle_room > subtitle_x + self.metric.width * 8 {
-                let subtitle_chars =
-                    ((subtitle_room - subtitle_x) / self.metric.width.max(1)) as usize;
-                let subtitle: String = subtitle.chars().take(subtitle_chars).collect();
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    subtitle_x,
-                    panel_y + 12,
-                    &subtitle,
-                    self.metric,
-                    font_size,
-                    PANEL_MUTED,
-                );
-            }
-            if panel_w > 140 {
+            ui_text!(
+                panel_x + 24,
+                panel_y + 12 + ui_metric.height + 2,
+                &fit_text(
+                    "Window, terminal, and security options - changes save immediately",
+                    panel_w.saturating_sub(160),
+                    ui_metric,
+                ),
+                PANEL_MUTED
+            );
+            if panel_w > 420 {
                 let swatches = [background, foreground, accent];
-                let swatch_x = panel_x + panel_w - 82;
+                let swatch_x = panel_x + panel_w.saturating_sub(90);
                 for (index, color) in swatches.into_iter().enumerate() {
-                    let x = swatch_x + index as u32 * 20;
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        x,
-                        panel_y + 13,
-                        16,
-                        16,
-                        PANEL_BORDER,
-                    );
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        x + 1,
-                        panel_y + 14,
-                        14,
-                        14,
-                        color,
-                    );
+                    let x = swatch_x + index as u32 * 24;
+                    ui_rect!(x, panel_y + 14, 18, 18, PANEL_BORDER);
+                    ui_rect!(x + 1, panel_y + 15, 16, 16, color);
                 }
             }
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
+            let header_h = (12 + ui_metric.height * 2 + 22).max(62);
+            let footer_h = 36;
+            let separator_y = panel_y + header_h.saturating_sub(8);
+            ui_rect!(
                 panel_x + 20,
-                panel_y + 40,
+                separator_y,
                 panel_w.saturating_sub(40),
                 1,
-                PANEL_BORDER,
+                PANEL_BORDER
             );
-            let header_h = 48;
-            let footer_h = 36;
             let list_top = panel_y + header_h;
-            let row_height = (self.metric.height + 4).max(24);
+            let row_height = (ui_metric.height + 6).max(24);
             let list_height = panel_h.saturating_sub(header_h + footer_h);
             let visible_rows = (list_height / row_height).max(1) as usize;
             let selected_index = self
@@ -4382,533 +5473,432 @@ impl App {
             let value_offset = (panel_w * 52 / 100)
                 .max(240)
                 .min(panel_w.saturating_sub(120));
-            let max_value_chars =
-                ((panel_w.saturating_sub(value_offset + 26)) / self.metric.width.max(1)) as usize;
+            let max_value_chars = ((panel_w.saturating_sub(value_offset + 26))
+                / ui_metric.width.max(1))
+            .max(4) as usize;
             for (row, &(is_header, index, label, value)) in
                 lines.iter().enumerate().skip(first_line).take(visible_rows)
             {
                 let y = list_top + (row - first_line) as u32 * row_height;
+                if y + row_height > list_top + list_height + row_height {
+                    break;
+                }
+                let _row_clip = ClipGuard::new(Rect::new(
+                    panel_x + 12,
+                    y.saturating_sub(2),
+                    panel_w.saturating_sub(24),
+                    row_height,
+                ));
                 if is_header {
                     let heading = format!("// {label}");
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 16,
-                        y - 2,
-                        panel_w.saturating_sub(32),
+                    ui_rect!(
+                        panel_x + 12,
+                        y.saturating_sub(2),
+                        panel_w.saturating_sub(24),
                         row_height - 2,
-                        0x0014_202E,
+                        0x0014_202E
                     );
-                    draw_text(
-                        &self.font,
-                        &mut self.scale_context,
-                        &mut self.glyph_cache,
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 24,
-                        y + 2,
-                        &heading,
-                        self.metric,
-                        font_size,
-                        PANEL_ACCENT,
-                    );
+                    ui_text!(panel_x + 22, y, &heading, PANEL_ACCENT);
                     continue;
                 }
                 if index == selected_index {
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 12,
-                        y - 2,
-                        panel_w.saturating_sub(24),
+                    ui_rect!(
+                        panel_x + 10,
+                        y.saturating_sub(2),
+                        panel_w.saturating_sub(20),
                         row_height - 2,
-                        PANEL_SELECTED,
+                        PANEL_SELECTED
                     );
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 12,
-                        y - 2,
+                    ui_rect!(
+                        panel_x + 10,
+                        y.saturating_sub(2),
                         3,
                         row_height - 2,
-                        PANEL_ACCENT,
+                        PANEL_ACCENT
                     );
                 }
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 24,
+                ui_text!(
+                    panel_x + 22,
                     y,
-                    label,
-                    self.metric,
-                    font_size,
+                    &fit_text(label, value_offset.saturating_sub(34), ui_metric),
                     if index == selected_index {
                         PANEL_TEXT
                     } else {
                         PANEL_LABEL
-                    },
+                    }
                 );
                 let value: String = value.chars().take(max_value_chars).collect();
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
+                ui_text!(
                     panel_x + value_offset,
                     y,
                     &value,
-                    self.metric,
-                    font_size,
                     if index == selected_index {
                         PANEL_ACCENT
                     } else {
                         PANEL_MUTED
-                    },
+                    }
                 );
             }
             if lines.len() > visible_rows {
                 let track_x = panel_x + panel_w.saturating_sub(8);
-                fill_rect(
-                    buffer,
-                    size.width,
-                    size.height,
-                    track_x,
-                    list_top,
-                    3,
-                    list_height,
-                    0x001B_2A3A,
-                );
+                ui_rect!(track_x, list_top, 3, list_height, 0x001B_2A3A);
                 let thumb_h = ((visible_rows as u32 * list_height) / lines.len() as u32).max(18);
                 let scroll_range = list_height.saturating_sub(thumb_h);
                 let denominator = lines.len().saturating_sub(visible_rows).max(1) as u32;
                 let thumb_y = list_top + scroll_range * first_line as u32 / denominator;
-                fill_rect(
-                    buffer,
-                    size.width,
-                    size.height,
-                    track_x,
-                    thumb_y,
-                    3,
-                    thumb_h,
-                    PANEL_ACCENT,
-                );
+                ui_rect!(track_x, thumb_y, 3, thumb_h, PANEL_ACCENT);
             }
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
+            let footer_separator_y = panel_y + panel_h.saturating_sub(footer_h);
+            ui_rect!(
                 panel_x + 20,
-                panel_y + panel_h.saturating_sub(footer_h),
+                footer_separator_y,
                 panel_w.saturating_sub(40),
                 1,
-                PANEL_BORDER,
+                PANEL_BORDER
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
+            ui_text!(
                 panel_x + 24,
-                panel_y + panel_h.saturating_sub(footer_h) + 10,
-                "Up/Down select   Left/Right change   Enter action   Esc close",
-                self.metric,
-                font_size,
-                PANEL_ACCENT,
+                footer_separator_y + 10,
+                &fit_text(
+                    "Up/Down select   Left/Right change   Enter action   Esc close",
+                    panel_w.saturating_sub(48),
+                    ui_metric,
+                ),
+                PANEL_ACCENT
             );
-        } else if self.palette_open {
-            let panel_x = size.width / 10;
-            let panel_y = size.height / 8;
-            let panel_w = size.width.saturating_sub(panel_x * 2);
+        } else if overlay == Some(OverlayKind::Palette) {
             let runner = palette_shell
                 .as_ref()
                 .expect("palette shell is detected while the palette is open");
-            let panel_h = 110 + actions::QUICK_ACTIONS.len() as u32 * 44;
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y,
-                panel_w,
-                panel_h,
-                0x0024_2734,
+            let row_h = (ui_metric.height * 2 + 12).max(40);
+            let row_total = palette_matches.len().max(1);
+            let desired_h = 96 + row_total.min(8) as u32 * row_h + 36;
+            let rect = modal_rect(size, 740, desired_h, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12,
+                &fit_text(
+                    "Quick actions - searchable local checks",
+                    rect.w.saturating_sub(40),
+                    ui_metric
+                ),
+                accent
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 14,
-                "Quick actions - local developer and security checks",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            let runner_line = format!(
+                "{} · {} · type to filter",
+                shell::platform_label(),
+                runner.kind.label()
             );
-            let max_chars = (panel_w.saturating_sub(36) / self.metric.width.max(1)) as usize;
-            let runner_line = format!("{} · {}", shell::platform_label(), runner.display_name());
-            let runner_line: String = runner_line.chars().take(max_chars).collect();
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 33,
-                &runner_line,
-                self.metric,
-                f32::from(self.settings.font_size),
-                0x00A6_A9B6,
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12 + ui_metric.height + 2,
+                &fit_text(&runner_line, rect.w.saturating_sub(40), ui_metric),
+                0x00A6_A9B6
             );
-            for (index, action) in actions::QUICK_ACTIONS.iter().enumerate() {
-                let y = panel_y + 68 + index as u32 * 44;
-                if index == self.palette_selection {
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 8,
-                        y - 4,
-                        panel_w.saturating_sub(16),
-                        40,
-                        0x0032_3544,
+            let query_line = if self.palette_query.is_empty() {
+                "> ".to_owned()
+            } else {
+                format!("> {}", self.palette_query)
+            };
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12 + (ui_metric.height + 2) * 2 + 4,
+                &query_line,
+                foreground
+            );
+            let header_h = 96;
+            let footer_h = 36;
+            let footer_y = rect.bottom().saturating_sub(footer_h);
+            ui_rect!(
+                rect.x + 16,
+                footer_y,
+                rect.w.saturating_sub(32),
+                1,
+                0x002B_3042
+            );
+            let rows_top = rect.y + header_h;
+            let list_height = footer_y.saturating_sub(rows_top + 6);
+            let visible_rows = (list_height / row_h).max(1) as usize;
+            if palette_matches.is_empty() {
+                ui_text!(
+                    rect.x + 20,
+                    rows_top + 10,
+                    &fit_text(
+                        "No actions match this filter.",
+                        rect.w.saturating_sub(40),
+                        ui_metric
+                    ),
+                    0x00A6_A9B6
+                );
+            } else {
+                let selection = self
+                    .palette_selection
+                    .min(palette_matches.len().saturating_sub(1));
+                let first_row = selection.saturating_sub(visible_rows.saturating_sub(1));
+                for (offset, &index) in palette_matches
+                    .iter()
+                    .skip(first_row)
+                    .take(visible_rows)
+                    .enumerate()
+                {
+                    let action = &actions::QUICK_ACTIONS[index];
+                    let y = rows_top + offset as u32 * row_h;
+                    let _row_clip = ClipGuard::new(Rect::new(
+                        rect.x + 8,
+                        y.saturating_sub(2),
+                        rect.w.saturating_sub(16),
+                        row_h,
+                    ));
+                    if index == palette_matches[selection] {
+                        ui_rect!(
+                            rect.x + 8,
+                            y.saturating_sub(2),
+                            rect.w.saturating_sub(16),
+                            row_h - 4,
+                            0x0032_3544
+                        );
+                        ui_rect!(rect.x + 8, y.saturating_sub(2), 3, row_h - 4, accent);
+                    }
+                    ui_text!(
+                        rect.x + 20,
+                        y,
+                        &fit_text(action.title, rect.w.saturating_sub(150), ui_metric),
+                        foreground
+                    );
+                    let group = action.group_label().to_ascii_uppercase();
+                    let group_w = (group.chars().count() as u32) * ui_metric.width;
+                    ui_text!(
+                        rect.right().saturating_sub(20 + group_w),
+                        y,
+                        &group,
+                        if action.group == actions::ActionGroup::Security {
+                            0x007A_FFA8
+                        } else {
+                            0x008F_93A2
+                        }
+                    );
+                    ui_text!(
+                        rect.x + 20,
+                        y + ui_metric.height + 2,
+                        &fit_text(
+                            action.command_for(runner.kind),
+                            rect.w.saturating_sub(40),
+                            ui_metric
+                        ),
+                        0x00A6_A9B6
                     );
                 }
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 18,
-                    y,
-                    action.title,
-                    self.metric,
-                    f32::from(self.settings.font_size),
-                    foreground,
-                );
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 18,
-                    y + 17,
-                    action.command_for(runner.kind),
-                    self.metric,
-                    f32::from(self.settings.font_size),
-                    0x00A6_A9B6,
-                );
             }
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + panel_h - 24,
-                "Up/Down select  Enter run in a new tab  Esc close",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            let footer = format!(
+                "{} match{} · Up/Down select · Enter run in a new tab · Esc close",
+                palette_matches.len(),
+                if palette_matches.len() == 1 { "" } else { "es" }
             );
-        } else if self.resource_panel_open {
-            let panel_x = size.width / 8;
-            let panel_y = size.height / 10;
-            let panel_w = size.width.saturating_sub(panel_x * 2);
-            let panel_h = size.height.saturating_sub(panel_y * 2);
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y,
-                panel_w,
-                panel_h,
-                0x0024_2734,
+            ui_text!(
+                rect.x + 20,
+                footer_y + 10,
+                &fit_text(&footer, rect.w.saturating_sub(40), ui_metric),
+                accent
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 14,
-                "Resource budget — direct shell process working sets",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+        } else if overlay == Some(OverlayKind::Resource) {
+            let rect = modal_rect(
+                size,
+                880,
+                size.height.saturating_sub(TAB_BAR_HEIGHT + 32),
+                16,
+            );
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12,
+                &fit_text(
+                    "Resource budget - direct shell process working sets",
+                    rect.w.saturating_sub(40),
+                    ui_metric
+                ),
+                accent
             );
             let startup_elapsed = self
                 .first_frame_elapsed
                 .unwrap_or_else(|| self.started_at.elapsed());
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 38,
-                &format!(
-                    "Startup to first frame: {:.0} ms",
-                    startup_elapsed.as_secs_f64() * 1000.0
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12 + ui_metric.height + 6,
+                &fit_text(
+                    &format!(
+                        "Startup to first frame: {:.0} ms",
+                        startup_elapsed.as_secs_f64() * 1000.0
+                    ),
+                    rect.w.saturating_sub(40),
+                    ui_metric,
                 ),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+                foreground
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 60,
-                &format!(
-                    "Sum of sampled working sets (shared pages may count twice): {:.1} MiB",
-                    resource_total as f64 / 1_048_576.0
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12 + (ui_metric.height + 2) * 2 + 4,
+                &fit_text(
+                    &format!(
+                        "Sum of sampled working sets (shared pages may count twice): {:.1} MiB",
+                        resource_total as f64 / 1_048_576.0
+                    ),
+                    rect.w.saturating_sub(40),
+                    ui_metric,
                 ),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+                foreground
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
-                panel_y + 82,
-                self.resource_action_status.as_deref().unwrap_or(
-                    "Select a background tab or pane and press P to pause/resume output",
+            ui_text!(
+                rect.x + 20,
+                rect.y + 12 + (ui_metric.height + 2) * 3 + 6,
+                &fit_text(
+                    self.resource_action_status.as_deref().unwrap_or(
+                        "Select a background tab or pane and press P to pause/resume output"
+                    ),
+                    rect.w.saturating_sub(40),
+                    ui_metric,
                 ),
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+                accent
             );
-            let footer_y = panel_y + panel_h.saturating_sub(28);
-            let visible_rows = (panel_h.saturating_sub(140) / 22).max(1) as usize;
+            let footer_y = rect.bottom().saturating_sub(30);
+            ui_rect!(
+                rect.x + 16,
+                footer_y.saturating_sub(6),
+                rect.w.saturating_sub(32),
+                1,
+                0x002B_3042
+            );
+            let rows_top = rect.y + 12 + (ui_metric.height + 2) * 4 + 14;
+            let row_h = (ui_metric.height + 8).max(22);
+            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
             let first_row = self
                 .resource_selection
                 .saturating_sub(visible_rows.saturating_sub(1));
-            for (row, (index, line)) in resource_lines
+            for (offset, (index, line)) in resource_lines
                 .iter()
                 .enumerate()
                 .skip(first_row)
                 .take(visible_rows)
                 .enumerate()
             {
-                let y = panel_y + 110 + row as u32 * 22;
+                let y = rows_top + offset as u32 * row_h;
+                let _row_clip = ClipGuard::new(Rect::new(
+                    rect.x + 8,
+                    y.saturating_sub(2),
+                    rect.w.saturating_sub(16),
+                    row_h,
+                ));
                 if index == self.resource_selection {
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 8,
-                        y - 3,
-                        panel_w.saturating_sub(16),
-                        20,
-                        0x0032_3544,
+                    ui_rect!(
+                        rect.x + 8,
+                        y.saturating_sub(2),
+                        rect.w.saturating_sub(16),
+                        row_h - 2,
+                        0x0032_3544
                     );
                 }
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 18,
+                ui_text!(
+                    rect.x + 20,
                     y,
-                    line,
-                    self.metric,
-                    f32::from(self.settings.font_size),
-                    foreground,
+                    &fit_text(line, rect.w.saturating_sub(40), ui_metric),
+                    foreground
                 );
             }
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 18,
+            ui_text!(
+                rect.x + 20,
                 footer_y,
-                "Up/Down or PageUp/PageDown navigate  P pause/resume  Esc close  1s refresh",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+                &fit_text(
+                    "Up/Down or PageUp/PageDown navigate  P pause/resume  Esc close  1s refresh",
+                    rect.w.saturating_sub(40),
+                    ui_metric,
+                ),
+                accent
             );
-        }
-        if let Some(input) = &self.rename_input {
-            let panel_width = size.width.saturating_sub(32).min(420);
-            let panel_x = size.width.saturating_sub(panel_width) / 2;
-            let panel_y = size.height / 2;
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y.saturating_sub(48),
-                panel_width,
-                96,
-                0x0024_2734,
+        } else if overlay == Some(OverlayKind::Rename)
+            && let Some(input) = &self.rename_input
+        {
+            let rect = modal_rect(size, 480, 112, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 18,
+                rect.y + 16,
+                &fit_text(
+                    &format!("Rename tab: {input}"),
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                foreground
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(32),
-                &format!("Rename tab: {input}"),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+            ui_text!(
+                rect.x + 18,
+                rect.bottom().saturating_sub(ui_metric.height + 14),
+                &fit_text(
+                    "Enter save   Esc cancel",
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                accent
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y + 8,
-                "Enter save  Esc cancel",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
-            );
-        }
-        if let Some(text) = &self.pending_paste {
-            let panel_width = size.width.saturating_sub(32).min(520);
-            let panel_x = size.width.saturating_sub(panel_width) / 2;
-            let panel_y = size.height / 2;
+        } else if overlay == Some(OverlayKind::PendingPaste)
+            && let Some(text) = &self.pending_paste
+        {
+            let rect = modal_rect(size, 540, 132, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
             let preview = sanitize_window_title(text.lines().next().unwrap_or_default());
-            let preview: String = preview.chars().take(48).collect();
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y.saturating_sub(48),
-                panel_width,
-                96,
-                0x0024_2734,
+            ui_text!(
+                rect.x + 18,
+                rect.y + 16,
+                &fit_text(
+                    &format!("Paste {} lines into the shell?", paste_line_count(text)),
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                foreground
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(32),
-                &format!("Paste {} lines into the shell?", paste_line_count(text)),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+            ui_text!(
+                rect.x + 18,
+                rect.y + 16 + ui_metric.height + 8,
+                &fit_text(
+                    &format!("Preview: {preview}"),
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                foreground
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(8),
-                &format!("Preview: {preview}"),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+            ui_text!(
+                rect.x + 18,
+                rect.bottom().saturating_sub(ui_metric.height + 14),
+                &fit_text(
+                    "Enter paste   Esc cancel",
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                accent
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y + 16,
-                "Enter paste  Esc cancel",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
-            );
-        }
-        if let Some(query) = &self.search_query {
-            let panel_width = size.width.saturating_sub(32).min(520);
-            let panel_x = size.width.saturating_sub(panel_width) / 2;
-            let panel_y = size.height / 2;
+        } else if overlay == Some(OverlayKind::Search)
+            && let Some(query) = &self.search_query
+        {
+            let rect = modal_rect(size, 540, 128, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
             let status = if query.is_empty() {
                 "Type a search and press Enter"
             } else if !self.search_performed {
-                "Enter search  Esc close"
+                "Enter search   Esc close"
             } else if self.search_matches.is_empty() {
                 "No matches"
             } else {
-                "Enter next match  Esc close"
+                "Enter next match   Esc close"
             };
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y.saturating_sub(40),
-                panel_width,
-                80,
-                0x0024_2734,
-            );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(24),
-                &format!("Find: {query}"),
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
-            );
             let status = if !self.search_matches.is_empty() {
                 let count = if self.search_matches.len() == MAX_SEARCH_MATCHES {
                     format!("{MAX_SEARCH_MATCHES}+ matches")
@@ -4919,70 +5909,77 @@ impl App {
             } else {
                 status.to_owned()
             };
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y + 8,
-                &status,
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            ui_text!(
+                rect.x + 18,
+                rect.y + 16,
+                &fit_text(
+                    &format!("Find: {query}"),
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                foreground
             );
-        }
-        if self.command_blocks_open {
-            let panel_width = size.width.saturating_sub(32).min(760);
-            let panel_x = size.width.saturating_sub(panel_width) / 2;
-            let panel_y = size.height / 2;
-            let panel_height = 96 + recent_blocks.len() as u32 * 24;
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_y.saturating_sub(panel_height / 2),
-                panel_width,
-                panel_height,
-                0x0024_2734,
+            ui_text!(
+                rect.x + 18,
+                rect.y + 16 + ui_metric.height + 8,
+                &fit_text(&status, rect.w.saturating_sub(36), ui_metric),
+                accent
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(panel_height / 2).saturating_add(12),
-                "Recent command blocks",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            ui_text!(
+                rect.x + 18,
+                rect.bottom().saturating_sub(ui_metric.height + 14),
+                &fit_text(
+                    "Enter search/next   Esc close",
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                0x00A6_A9B6
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(panel_height / 2).saturating_add(34),
+        } else if overlay == Some(OverlayKind::CommandBlocks) {
+            let row_h = (ui_metric.height + 8).max(24);
+            let desired_h = 96 + recent_blocks.len().clamp(1, 8) as u32 * row_h + 36;
+            let rect = modal_rect(size, 780, desired_h, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 18,
+                rect.y + 14,
+                &fit_text(
+                    "Recent command blocks",
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                accent
+            );
+            ui_text!(
+                rect.x + 18,
+                rect.y + 14 + ui_metric.height + 4,
                 if recent_blocks.is_empty() {
                     "No blocks yet; shell integration must emit OSC 133"
                 } else {
                     "Exit status · duration · command"
                 },
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+                foreground
             );
-            let max_chars = (panel_width.saturating_sub(32) / self.metric.width.max(1)) as usize;
-            for (index, block) in recent_blocks.iter().enumerate() {
+            let footer_y = rect.bottom().saturating_sub(34);
+            ui_rect!(
+                rect.x + 16,
+                footer_y.saturating_sub(6),
+                rect.w.saturating_sub(32),
+                1,
+                0x002B_3042
+            );
+            let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
+            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+            for (row, block) in recent_blocks.iter().take(visible_rows).enumerate() {
+                let y = rows_top + row as u32 * row_h;
+                let _row_clip = ClipGuard::new(Rect::new(
+                    rect.x + 10,
+                    y.saturating_sub(2),
+                    rect.w.saturating_sub(20),
+                    row_h,
+                ));
                 let status = block
                     .exit_code
                     .map_or_else(|| "?".to_owned(), |code| code.to_string());
@@ -4990,104 +5987,95 @@ impl App {
                     "{status:>3}  {:>6} ms  {}",
                     block.duration_ms, block.command
                 );
-                let line: String = line.chars().take(max_chars).collect();
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 16,
-                    panel_y.saturating_sub(panel_height / 2) + 60 + index as u32 * 24,
-                    &line,
-                    self.metric,
-                    f32::from(self.settings.font_size),
+                ui_text!(
+                    rect.x + 18,
+                    y,
+                    &fit_text(&line, rect.w.saturating_sub(36), ui_metric),
                     match block.exit_code {
                         Some(0) => 0x004A_C97A,
                         Some(_) => 0x00F3_8B8B,
                         None => 0x008F_93A2,
-                    },
+                    }
                 );
             }
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_y.saturating_sub(panel_height / 2) + panel_height - 24,
-                "OSC 133 shell markers required · Esc closes",
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            ui_text!(
+                rect.x + 18,
+                footer_y + 10,
+                &fit_text(
+                    "OSC 133 shell markers required · Esc closes",
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                accent
             );
-        }
-        if let Some(query) = &self.history_search_query {
-            let panel_width = size.width.saturating_sub(32).min(860);
-            let panel_x = size.width.saturating_sub(panel_width) / 2;
-            let panel_y = size.height / 2;
-            let panel_height = 338;
-            let panel_top = panel_y.saturating_sub(panel_height / 2);
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                panel_x,
-                panel_top,
-                panel_width,
-                panel_height,
-                0x0024_2734,
+        } else if overlay == Some(OverlayKind::HistorySearch)
+            && let Some(query) = &self.history_search_query
+        {
+            let rect = modal_rect(
+                size,
+                880,
+                size.height.saturating_sub(TAB_BAR_HEIGHT + 32).min(390),
+                16,
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_top + 12,
-                &format!("Session search: {query}"),
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(
+                rect.x + 18,
+                rect.y + 14,
+                &fit_text(
+                    &format!("Session search: {query}"),
+                    rect.w.saturating_sub(36),
+                    ui_metric
+                ),
+                accent
             );
             let status = if self.settings.local_history_enabled {
                 "Local history capture is on"
             } else {
                 "Capture is off; enable it in preferences to save future commands"
             };
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_top + 34,
-                status,
-                self.metric,
-                f32::from(self.settings.font_size),
-                foreground,
+            ui_text!(
+                rect.x + 18,
+                rect.y + 14 + ui_metric.height + 4,
+                &fit_text(status, rect.w.saturating_sub(36), ui_metric),
+                foreground
             );
-            let first = self.history_selection.saturating_sub(5);
-            let max_chars = (panel_width.saturating_sub(32) / self.metric.width.max(1)) as usize;
-            for (index, entry) in history_matches.iter().enumerate().skip(first).take(6) {
-                let row_y = panel_top + 62 + (index - first) as u32 * 40;
+            let footer_y = rect.bottom().saturating_sub(32);
+            ui_rect!(
+                rect.x + 16,
+                footer_y.saturating_sub(6),
+                rect.w.saturating_sub(32),
+                1,
+                0x002B_3042
+            );
+            let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
+            let row_h = (ui_metric.height * 2 + 10).max(38);
+            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+            let first = self
+                .history_selection
+                .saturating_sub(visible_rows.saturating_sub(1));
+            for (offset, (index, entry)) in history_matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(visible_rows)
+                .enumerate()
+            {
+                let row_y = rows_top + offset as u32 * row_h;
+                let _row_clip = ClipGuard::new(Rect::new(
+                    rect.x + 10,
+                    row_y.saturating_sub(2),
+                    rect.w.saturating_sub(20),
+                    row_h,
+                ));
                 if index == self.history_selection {
-                    fill_rect(
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 8,
-                        row_y - 4,
-                        panel_width.saturating_sub(16),
-                        36,
-                        0x0032_3544,
+                    ui_rect!(
+                        rect.x + 10,
+                        row_y.saturating_sub(2),
+                        rect.w.saturating_sub(20),
+                        row_h - 2,
+                        0x0032_3544
                     );
                 }
                 let status = entry
@@ -5099,36 +6087,18 @@ impl App {
                     entry.duration_ms,
                     entry.command
                 );
-                let line: String = line.chars().take(max_chars).collect();
-                draw_text(
-                    &self.font,
-                    &mut self.scale_context,
-                    &mut self.glyph_cache,
-                    buffer,
-                    size.width,
-                    size.height,
-                    panel_x + 16,
+                ui_text!(
+                    rect.x + 18,
                     row_y,
-                    &line,
-                    self.metric,
-                    f32::from(self.settings.font_size),
-                    foreground,
+                    &fit_text(&line, rect.w.saturating_sub(36), ui_metric),
+                    foreground
                 );
                 if let Some(output) = entry.output.lines().next().filter(|line| !line.is_empty()) {
-                    let output: String = output.chars().take(max_chars).collect();
-                    draw_text(
-                        &self.font,
-                        &mut self.scale_context,
-                        &mut self.glyph_cache,
-                        buffer,
-                        size.width,
-                        size.height,
-                        panel_x + 28,
-                        row_y + 17,
-                        &output,
-                        self.metric,
-                        f32::from(self.settings.font_size),
-                        0x00A6_A9B6,
+                    ui_text!(
+                        rect.x + 30,
+                        row_y + ui_metric.height + 2,
+                        &fit_text(&format!("↳ {output}"), rect.w.saturating_sub(48), ui_metric),
+                        0x00A6_A9B6
                     );
                 }
             }
@@ -5136,19 +6106,58 @@ impl App {
                 "{} saved matches · Ctrl+Shift+Delete clears history · Esc closes",
                 history_matches.len()
             );
-            draw_text(
-                &self.font,
-                &mut self.scale_context,
-                &mut self.glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                panel_x + 16,
-                panel_top + panel_height - 24,
-                &footer,
-                self.metric,
-                f32::from(self.settings.font_size),
-                accent,
+            ui_text!(
+                rect.x + 18,
+                footer_y + 10,
+                &fit_text(&footer, rect.w.saturating_sub(36), ui_metric),
+                accent
+            );
+        } else if overlay == Some(OverlayKind::LinkPrompt)
+            && let Some(uri) = &self.link_prompt
+        {
+            let preview: String = uri
+                .chars()
+                .map(|ch| {
+                    if ch.is_control() || ch == '\u{202e}' || ch == '\u{2066}' {
+                        '?'
+                    } else {
+                        ch
+                    }
+                })
+                .take(2048)
+                .collect();
+            let rect = modal_rect(size, 640, 172, 16);
+            let _clip = ClipGuard::new(rect);
+            ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
+            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_text!(rect.x + 20, rect.y + 16, "Open this external link?", accent);
+            let max_chars = (rect.w.saturating_sub(40) / ui_metric.width.max(1)).max(12) as usize;
+            let wrapped = wrap_text(&preview, max_chars);
+            let mut y = rect.y + 16 + ui_metric.height + 8;
+            for line in wrapped.iter().take(3) {
+                ui_text!(
+                    rect.x + 20,
+                    y,
+                    &fit_text(line, rect.w.saturating_sub(40), ui_metric),
+                    foreground
+                );
+                y += ui_metric.height + 3;
+            }
+            ui_text!(
+                rect.x + 20,
+                rect.bottom().saturating_sub(ui_metric.height * 2 + 20),
+                "Only open links you trust.",
+                0x00FF_D166
+            );
+            ui_text!(
+                rect.x + 20,
+                rect.bottom().saturating_sub(ui_metric.height + 14),
+                &fit_text(
+                    "Enter open in browser   Esc cancel",
+                    rect.w.saturating_sub(40),
+                    ui_metric
+                ),
+                accent
             );
         }
         let composition_time = frame_started.elapsed();
@@ -5232,6 +6241,15 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+struct BannerDetails<'a> {
+    local_history: bool,
+    theme: &'a str,
+    renderer: &'a str,
+    scrollback: usize,
+    tab_count: usize,
+    input_locked: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_banner(
     font: &[FontFace],
@@ -5240,7 +6258,7 @@ fn draw_banner(
     buffer: &mut [u32],
     size: PhysicalSize<u32>,
     session: &banner::SessionBanner,
-    local_history: bool,
+    details: &BannerDetails<'_>,
     padding: u32,
     metric: CellMetric,
     font_size: f32,
@@ -5253,192 +6271,93 @@ fn draw_banner(
     const BANNER_MUTED: u32 = 0x0080_A8A4;
     const BANNER_AMBER: u32 = 0x00FF_D166;
 
-    let content_top = TAB_BAR_HEIGHT + padding;
-    let avail_w = size.width.saturating_sub(padding.saturating_mul(2));
-    let avail_h = size
-        .height
-        .saturating_sub(content_top.saturating_add(padding));
-    let desired_h = metric.height.saturating_add(3).saturating_mul(17) + 24;
-    let panel_w = avail_w.saturating_sub(16).min(980);
-    let panel_h = avail_h.saturating_sub(12).min(desired_h);
-    if panel_w < 320 || panel_h < 150 {
+    let margin = padding.saturating_add(16).min(size.width / 6);
+    let area = Rect::new(
+        margin,
+        TAB_BAR_HEIGHT.saturating_add(margin),
+        size.width.saturating_sub(margin.saturating_mul(2)),
+        size.height
+            .saturating_sub(TAB_BAR_HEIGHT.saturating_add(margin.saturating_mul(2))),
+    );
+    if area.w < 280 || area.h < 140 {
         return;
     }
-    let panel_x = padding + avail_w.saturating_sub(panel_w) / 2;
-    let panel_y = content_top + 6;
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        BANNER_BG,
-    );
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x,
-        panel_y,
-        panel_w,
-        1,
-        BANNER_BORDER,
-    );
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x,
-        panel_y + panel_h.saturating_sub(1),
-        panel_w,
-        1,
-        BANNER_BORDER,
-    );
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x,
-        panel_y,
-        1,
-        panel_h,
-        BANNER_BORDER,
-    );
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x + panel_w.saturating_sub(1),
-        panel_y,
-        1,
-        panel_h,
-        BANNER_BORDER,
-    );
-    let corner = 56.min(panel_w / 4);
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x,
-        panel_y,
-        corner,
-        2,
-        BANNER_CYAN,
-    );
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x + panel_w.saturating_sub(corner),
-        panel_y + panel_h.saturating_sub(2),
-        corner,
-        2,
-        BANNER_CYAN,
-    );
-    let title = format!("{} - v{}", banner::BANNER_TITLE, env!("CARGO_PKG_VERSION"));
-    draw_text(
-        font,
-        scale_context,
-        glyph_cache,
-        buffer,
-        size.width,
-        size.height,
-        panel_x + 22,
-        panel_y + 12,
-        &title,
-        metric,
-        font_size,
-        BANNER_CYAN,
-    );
-    let panel_chars = (panel_w.saturating_sub(44) / metric.width.max(1)) as usize;
-    let status = "LOCAL SESSION";
-    let title_chars = title.chars().count();
-    let status_chars = status.chars().count();
-    if panel_chars > title_chars + status_chars + 4 {
-        let status_x = panel_x + panel_w - 22 - (status_chars as u32) * metric.width;
-        draw_text(
-            font,
-            scale_context,
-            glyph_cache,
-            buffer,
-            size.width,
-            size.height,
-            status_x,
-            panel_y + 12,
-            status,
-            metric,
-            font_size,
-            BANNER_GREEN,
-        );
-    }
-    fill_rect(
-        buffer,
-        size.width,
-        size.height,
-        panel_x + 20,
-        panel_y + 36,
-        panel_w.saturating_sub(40),
-        1,
-        BANNER_BORDER,
-    );
-    let content_y = panel_y + 48;
-    let footer_y = panel_y + panel_h.saturating_sub(28);
-    let content_bottom = footer_y.saturating_sub(8);
-    let max_info_rows = (content_bottom.saturating_sub(content_y) / metric.height.max(1)) as usize;
-    let side_by_side = panel_w >= 720;
+    let panel_w = area.w.min(960);
+    let inner_w = panel_w.saturating_sub(48);
     let art_cols = session
         .art
         .iter()
         .map(|line| line.chars().count())
         .max()
-        .unwrap_or(0) as u32;
-    let (art_x, info_x, info_w) = if side_by_side {
-        let art_x = panel_x + 24;
-        let info_x = art_x + art_cols * metric.width + 26;
-        (
-            Some(art_x),
-            info_x,
-            (panel_x + panel_w.saturating_sub(20)).saturating_sub(info_x),
-        )
+        .unwrap_or(0)
+        .min(44) as u32;
+    let art_w = art_cols.saturating_mul(metric.width);
+    let side_by_side = panel_w >= 700 && art_w.saturating_add(330) <= inner_w;
+    let info_w = if side_by_side {
+        inner_w.saturating_sub(art_w.saturating_add(28))
     } else {
-        (None, panel_x + 24, panel_w.saturating_sub(48))
+        inner_w
     };
-    if let Some(art_x) = art_x {
-        let art_rows = max_info_rows.min(session.art.len());
-        for (index, line) in session.art.iter().take(art_rows).enumerate() {
-            let color = if index + 2 >= session.art.len() {
-                BANNER_MUTED
-            } else if index % 2 == 0 {
-                BANNER_CYAN
+    let info_chars = (info_w / metric.width.max(1)).max(20) as usize;
+    let field = |label: &str, value: &str| format!("{label:<10}: {value}");
+    let separator: String = "-".repeat(info_chars.clamp(10, 28));
+    let mut info: Vec<(String, u32)> = vec![
+        (
+            format!("{}@{}", session.username, session.machine),
+            BANNER_GREEN,
+        ),
+        (separator, BANNER_MUTED),
+        (String::new(), BANNER_MUTED),
+        (field("OS", &session.platform), BANNER_TEXT),
+        (field("Shell", &session.shell), BANNER_TEXT),
+        (
+            field(
+                "Terminal",
+                &format!("RusmuX v{}", env!("CARGO_PKG_VERSION")),
+            ),
+            BANNER_TEXT,
+        ),
+        (field("Theme", details.theme), BANNER_TEXT),
+        (field("Renderer", details.renderer), BANNER_TEXT),
+        (field("Local time", &session.local_time), BANNER_TEXT),
+        (field("Session", "local PTY - no cloud relay"), BANNER_MUTED),
+        (field("Telemetry", "none built in"), BANNER_MUTED),
+        (
+            field(
+                "History",
+                if details.local_history {
+                    "ON (local, opt-in)"
+                } else {
+                    "OFF (local, opt-in)"
+                },
+            ),
+            BANNER_MUTED,
+        ),
+        (
+            field("Scrollback", &format!("{} lines", details.scrollback)),
+            BANNER_MUTED,
+        ),
+        (
+            field("Tabs", &format!("{} open", details.tab_count)),
+            BANNER_MUTED,
+        ),
+        (
+            field(
+                "Input",
+                if details.input_locked {
+                    "LOCKED - Ctrl+Shift+L"
+                } else {
+                    "Ready - Ctrl+Shift+L"
+                },
+            ),
+            if details.input_locked {
+                BANNER_AMBER
             } else {
-                BANNER_GREEN
-            };
-            draw_text(
-                font,
-                scale_context,
-                glyph_cache,
-                buffer,
-                size.width,
-                size.height,
-                art_x,
-                content_y + index as u32 * metric.height,
-                line,
-                metric,
-                font_size,
-                color,
-            );
-        }
-    }
-    let info_chars = (info_w / metric.width.max(1)).max(12) as usize;
-    let mut info: Vec<(String, u32)> = Vec::new();
-    let field = |label: &str, value: &str| format!("{label:<9}: {value}");
-    info.push((field("operator", &session.username), BANNER_TEXT));
-    info.push((field("machine", &session.machine), BANNER_TEXT));
-    info.push((field("platform", &session.platform), BANNER_TEXT));
-    info.push((field("shell", &session.shell), BANNER_TEXT));
-    info.push((String::new(), BANNER_MUTED));
+                BANNER_MUTED
+            },
+        ),
+        (String::new(), BANNER_MUTED),
+    ];
     for (index, line) in wrap_text(session.wish, info_chars.saturating_sub(3))
         .into_iter()
         .enumerate()
@@ -5447,28 +6366,83 @@ fn draw_banner(
         info.push((format!("{prefix}{line}"), BANNER_GREEN));
     }
     info.push((String::new(), BANNER_MUTED));
-    info.push(("channel  : local PTY - no cloud relay".into(), BANNER_MUTED));
-    info.push(("telemetry: none built in".into(), BANNER_MUTED));
-    info.push((
-        format!(
-            "history  : {} (local, opt-in)",
-            if local_history { "ON" } else { "OFF" }
-        ),
-        BANNER_MUTED,
-    ));
-    for (index, line) in wrap_text(session.tip, info_chars.saturating_sub(11))
+    for (index, line) in wrap_text(session.tip, info_chars.saturating_sub(12))
         .into_iter()
         .enumerate()
     {
         let prefix = if index == 0 {
-            "tip      : "
+            "tip       : "
         } else {
-            "           "
+            "            "
         };
         info.push((format!("{prefix}{line}"), BANNER_AMBER));
     }
-    for (row, (line, color)) in info.iter().take(max_info_rows).enumerate() {
-        let line: String = line.chars().take(info_chars).collect();
+    let art_rows = if side_by_side { session.art.len() } else { 0 };
+    let content_rows = info.len().max(art_rows) as u32;
+    let header_h: u32 = 46;
+    let footer_h: u32 = 34;
+    let line_h = metric.height.max(1);
+    let desired_h = header_h
+        .saturating_add(content_rows.saturating_mul(line_h))
+        .saturating_add(footer_h)
+        .saturating_add(10);
+    let panel_h = desired_h.min(area.h);
+    if panel_h < 150 {
+        return;
+    }
+    let panel = Rect::new(
+        area.x + area.w.saturating_sub(panel_w) / 2,
+        area.y + area.h.saturating_sub(panel_h) / 2,
+        panel_w,
+        panel_h,
+    );
+    let _clip = ClipGuard::new(panel);
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        panel.x,
+        panel.y,
+        panel.w,
+        panel.h,
+        BANNER_BG,
+    );
+    for (x, y, w, h) in [
+        (panel.x, panel.y, panel.w, 1),
+        (panel.x, panel.bottom().saturating_sub(1), panel.w, 1),
+        (panel.x, panel.y, 1, panel.h),
+        (panel.right().saturating_sub(1), panel.y, 1, panel.h),
+    ] {
+        fill_rect(buffer, size.width, size.height, x, y, w, h, BANNER_BORDER);
+    }
+    let corner = 52.min(panel.w / 4);
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        panel.x,
+        panel.y,
+        corner,
+        2,
+        BANNER_CYAN,
+    );
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        panel.right().saturating_sub(corner),
+        panel.bottom().saturating_sub(2),
+        corner,
+        2,
+        BANNER_CYAN,
+    );
+    let draw_line = |buffer: &mut [u32],
+                     scale_context: &mut ScaleContext,
+                     glyph_cache: &mut HashMap<GlyphKey, CachedGlyph>,
+                     x: u32,
+                     y: u32,
+                     text: &str,
+                     color: u32| {
         draw_text(
             font,
             scale_context,
@@ -5476,29 +6450,138 @@ fn draw_banner(
             buffer,
             size.width,
             size.height,
-            info_x,
-            content_y + row as u32 * metric.height,
-            &line,
+            x,
+            y,
+            text,
             metric,
             font_size,
-            *color,
+            color,
         );
-    }
-    let footer = "> press any key to start session  //  banner uses local identity only";
-    let footer_chars = (panel_w.saturating_sub(44) / metric.width.max(1)) as usize;
-    let footer: String = footer.chars().take(footer_chars).collect();
-    draw_text(
-        font,
+    };
+    let title = format!("{} - v{}", banner::BANNER_TITLE, env!("CARGO_PKG_VERSION"));
+    let status = "LOCAL SESSION";
+    let status_w = (status.chars().count() as u32).saturating_mul(metric.width);
+    let title_max = if inner_w > status_w + 24 {
+        inner_w.saturating_sub(status_w + 24)
+    } else {
+        inner_w
+    };
+    draw_line(
+        buffer,
         scale_context,
         glyph_cache,
+        panel.x + 24,
+        panel.y + 14,
+        &fit_text(&title, title_max, metric),
+        BANNER_CYAN,
+    );
+    if inner_w > status_w + 24 {
+        draw_line(
+            buffer,
+            scale_context,
+            glyph_cache,
+            panel.right().saturating_sub(24 + status_w),
+            panel.y + 14,
+            status,
+            BANNER_GREEN,
+        );
+    }
+    let divider_y = panel.y + header_h.saturating_sub(8);
+    fill_rect(
         buffer,
         size.width,
         size.height,
-        panel_x + 22,
-        footer_y,
-        &footer,
-        metric,
-        font_size,
+        panel.x + 20,
+        divider_y,
+        panel.w.saturating_sub(40),
+        1,
+        BANNER_BORDER,
+    );
+    let content_top = panel.y + header_h;
+    let footer_top = panel.bottom().saturating_sub(footer_h);
+    let content_bottom = footer_top.saturating_sub(8);
+    let available_rows = (content_bottom.saturating_sub(content_top) / line_h) as usize;
+    let art_x = panel.x + 24;
+    if side_by_side && available_rows > 0 {
+        let _art_clip = ClipGuard::new(Rect::new(
+            art_x,
+            content_top,
+            art_w,
+            content_bottom.saturating_sub(content_top),
+        ));
+        let (art_primary, art_secondary) = match session.art_style % 4 {
+            0 => (BANNER_CYAN, BANNER_GREEN),
+            1 => (BANNER_GREEN, BANNER_CYAN),
+            2 => (BANNER_AMBER, BANNER_CYAN),
+            _ => (BANNER_CYAN, BANNER_AMBER),
+        };
+        for (index, line) in session.art.iter().take(available_rows).enumerate() {
+            let color = if index + 1 >= session.art.len() {
+                BANNER_MUTED
+            } else if index % 2 == 0 {
+                art_primary
+            } else {
+                art_secondary
+            };
+            let line: String = line.chars().take(art_cols as usize).collect();
+            draw_line(
+                buffer,
+                scale_context,
+                glyph_cache,
+                art_x,
+                content_top + index as u32 * line_h,
+                &line,
+                color,
+            );
+        }
+    }
+    let info_x = if side_by_side {
+        art_x + art_w + 28
+    } else {
+        panel.x + 24
+    };
+    let info_right = panel.right().saturating_sub(24);
+    let info_width = info_right.saturating_sub(info_x);
+    {
+        let _info_clip = ClipGuard::new(Rect::new(
+            info_x,
+            content_top,
+            info_width,
+            content_bottom.saturating_sub(content_top),
+        ));
+        for (row, (line, color)) in info.iter().take(available_rows).enumerate() {
+            draw_line(
+                buffer,
+                scale_context,
+                glyph_cache,
+                info_x,
+                content_top + row as u32 * line_h,
+                &fit_text(line, info_width, metric),
+                *color,
+            );
+        }
+    }
+    fill_rect(
+        buffer,
+        size.width,
+        size.height,
+        panel.x + 20,
+        footer_top.saturating_sub(8),
+        panel.w.saturating_sub(40),
+        1,
+        BANNER_BORDER,
+    );
+    let footer = format!(
+        "> press any key to start session  //  {} art generated locally for this launch",
+        session.art_name
+    );
+    draw_line(
+        buffer,
+        scale_context,
+        glyph_cache,
+        panel.x + 24,
+        footer_top + 8,
+        &fit_text(&footer, inner_w, metric),
         BANNER_CYAN,
     );
 }
@@ -5526,6 +6609,12 @@ fn draw_terminal_pane(
     padding: u32,
     default_cursor: settings::CursorShape,
 ) {
+    let _pane_clip = ClipGuard::new(Rect::new(
+        pane_origin_x,
+        TAB_BAR_HEIGHT,
+        pane_width,
+        size.height.saturating_sub(TAB_BAR_HEIGHT),
+    ));
     let screen = terminal.parser.screen();
     let link_state = terminal.links.lock().unwrap_or_else(|e| e.into_inner());
     let command_state = terminal
@@ -5919,6 +7008,14 @@ fn draw_shaped_run(
                     {
                         continue;
                     }
+                    if let Some(clip) = active_clip()
+                        && (px < clip.x as i32
+                            || py < clip.y as i32
+                            || px >= clip.right() as i32
+                            || py >= clip.bottom() as i32)
+                    {
+                        continue;
+                    }
                     let index = (py as u32 * width + px as u32) as usize;
                     blend_pixel(buffer, index, color, alpha);
                 }
@@ -5992,7 +7089,14 @@ fn draw_kitty_image(
             let color = (u32::from(image.rgba[source]) << 16)
                 | (u32::from(image.rgba[source + 1]) << 8)
                 | u32::from(image.rgba[source + 2]);
-            let destination = ((y0 + dy) * size.width + x0 + dx) as usize;
+            let dest_x = x0 + dx;
+            let dest_y = y0 + dy;
+            if let Some(clip) = active_clip()
+                && !clip.contains(dest_x, dest_y)
+            {
+                continue;
+            }
+            let destination = (dest_y * size.width + dest_x) as usize;
             blend_pixel(
                 buffer,
                 destination,
@@ -6120,8 +7224,17 @@ fn resolve_program(program: String) -> String {
     program
 }
 
-fn grid_size(size: PhysicalSize<u32>, metric: CellMetric, padding: u32) -> (u16, u16) {
-    let cols = size.width.saturating_sub(padding * 2) / metric.width.max(1);
+fn grid_size(
+    size: PhysicalSize<u32>,
+    metric: CellMetric,
+    padding: u32,
+    show_scrollbar: bool,
+) -> (u16, u16) {
+    let scrollbar_gutter = if show_scrollbar { 6 } else { 0 };
+    let cols = size
+        .width
+        .saturating_sub(padding.saturating_mul(2).saturating_add(scrollbar_gutter))
+        / metric.width.max(1);
     let rows = size
         .height
         .saturating_sub(padding + TAB_BAR_HEIGHT + padding)
@@ -6327,6 +7440,14 @@ fn draw_char(
             if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
                 continue;
             }
+            if let Some(clip) = active_clip()
+                && (px < clip.x as i32
+                    || py < clip.y as i32
+                    || px >= clip.right() as i32
+                    || py >= clip.bottom() as i32)
+            {
+                continue;
+            }
             let i = (py as u32 * width + px as u32) as usize;
             blend_pixel(buffer, i, color, alpha);
         }
@@ -6409,12 +7530,31 @@ fn fill_rect(
     rh: u32,
     color: u32,
 ) {
-    let x2 = x.saturating_add(rw).min(width);
-    let y2 = y.saturating_add(rh).min(height);
-    for py in y.min(height)..y2 {
-        let start = (py * width + x.min(width)) as usize;
+    let mut rect = Rect::new(x, y, rw, rh).intersect(Rect::new(0, 0, width, height));
+    if let Some(clip) = active_clip() {
+        rect = rect.intersect(clip);
+    }
+    let x2 = rect.right();
+    let y2 = rect.bottom();
+    for py in rect.y..y2 {
+        let start = (py * width + rect.x) as usize;
         let end = (py * width + x2) as usize;
         buffer[start..end].fill(color);
+    }
+}
+
+fn dim_rect(buffer: &mut [u32], width: u32, height: u32, rect: Rect, strength: u32) {
+    let rect = rect.intersect(Rect::new(0, 0, width, height));
+    let remaining = 255u32.saturating_sub(strength.min(255));
+    for py in rect.y..rect.bottom() {
+        for px in rect.x..rect.right() {
+            let index = (py * width + px) as usize;
+            let pixel = buffer[index];
+            let r = ((pixel >> 16) & 255) * remaining / 255;
+            let g = ((pixel >> 8) & 255) * remaining / 255;
+            let b = (pixel & 255) * remaining / 255;
+            buffer[index] = (r << 16) | (g << 8) | b;
+        }
     }
 }
 
@@ -6473,16 +7613,18 @@ fn color_rgb(color: vt100::Color, default: u32) -> u32 {
 #[cfg(test)]
 mod security_tests {
     use super::{
-        HyperlinkSpan, MAX_TAB_NAME_CHARS, TerminalCallbacks, append_sanitized_text,
-        can_pause_terminal, concise_tab_title, cursor_key_bytes, cursor_style_kind,
-        effective_high_contrast, encode_mouse_event, find_screen_matches, hyperlink_contains,
-        is_multiline_paste, normalize_tab_name, paste_line_count, percentile_ms,
+        CellMetric, HyperlinkSpan, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT, TAB_BAR_HEIGHT,
+        TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
+        concise_tab_title, cursor_key_bytes, cursor_style_kind, effective_high_contrast,
+        encode_mouse_event, find_screen_matches, fit_text, grid_size, hyperlink_contains,
+        is_multiline_paste, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
         sanitize_paste_text, sanitize_window_title, scrollbar_thumb_position, settings,
-        should_throttle_child, should_trim_working_set, unique_tab_names, validate_hyperlink_uri,
-        visible_hyperlink_ranges, wrap_text,
+        should_throttle_child, should_trim_working_set, top_bar_layout, unique_tab_names,
+        validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
+    use winit::dpi::PhysicalSize;
     use winit::keyboard::NamedKey;
 
     #[test]
@@ -6925,5 +8067,83 @@ mod security_tests {
         assert!(can_pause_terminal(false, true));
         assert!(!can_pause_terminal(true, true));
         assert!(!can_pause_terminal(false, false));
+    }
+
+    #[test]
+    fn top_bar_layout_keeps_menu_tabs_and_controls_separate() {
+        let metric = CellMetric {
+            width: 9,
+            height: 19,
+            baseline: 15,
+        };
+        for width in [480u32, 640, 1024, 1600, 2560] {
+            let bar: TopBarLayout = top_bar_layout(width, metric, 13.0);
+            assert!(bar.capacity >= 1);
+            for index in 1..5 {
+                assert!(bar.menu_x[index] >= bar.menu_x[index - 1] + bar.menu_w[index - 1]);
+            }
+            assert!(bar.menu_end <= width);
+            assert!(bar.tabs_x <= bar.plus.x);
+            assert!(bar.plus.x.saturating_add(bar.plus.w) <= width);
+            assert!(bar.plus.y >= MENU_BAR_HEIGHT);
+            assert!(bar.plus.y + bar.plus.h <= TAB_BAR_HEIGHT);
+            let tab_area_end = bar
+                .tabs_x
+                .saturating_add((bar.capacity as u32).saturating_mul(bar.tab_width));
+            assert!(
+                tab_area_end <= bar.plus.x,
+                "width {width}: tabs end {tab_area_end} overlaps plus at {}",
+                bar.plus.x
+            );
+            if let Some(status) = bar.status {
+                assert!(status.x >= bar.menu_end);
+                assert!(status.x + status.w <= width);
+                assert!(status.y + status.h <= MENU_BAR_HEIGHT);
+            }
+            assert!(bar.tab_width <= TAB_MAX_WIDTH);
+        }
+    }
+
+    #[test]
+    fn fit_text_shortens_labels_with_ellipsis_and_never_overflows() {
+        let metric = CellMetric {
+            width: 10,
+            height: 20,
+            baseline: 16,
+        };
+        assert_eq!(fit_text("PowerShell", 100, metric), "PowerShell");
+        let fitted = fit_text("Very long terminal tab title", 100, metric);
+        assert_eq!(fitted.chars().count(), 10);
+        assert!(fitted.ends_with("..."));
+        assert_eq!(fit_text("anything", 20, metric), "..");
+    }
+
+    #[test]
+    fn modal_rect_stays_inside_the_content_area() {
+        for (window_width, window_height) in [(480u32, 320u32), (1024, 700), (2560, 1440)] {
+            let size = PhysicalSize::new(window_width, window_height);
+            for (max_w, max_h) in [(740u32, 300u32), (540, 900), (900, 200)] {
+                let rect = modal_rect(size, max_w, max_h, 16);
+                assert!(rect.x >= 16);
+                assert!(rect.y >= TAB_BAR_HEIGHT + 16);
+                assert!(rect.right() <= window_width.saturating_sub(16));
+                assert!(rect.bottom() <= window_height.saturating_sub(16));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_size_reserves_a_gutter_for_the_scrollbar() {
+        let metric = CellMetric {
+            width: 10,
+            height: 20,
+            baseline: 16,
+        };
+        let size = PhysicalSize::new(1000, 700);
+        let (without_scrollbar, rows_without) = grid_size(size, metric, 10, false);
+        let (with_scrollbar, rows_with) = grid_size(size, metric, 10, true);
+        assert_eq!(without_scrollbar, 98);
+        assert_eq!(with_scrollbar, 97);
+        assert_eq!(rows_with, rows_without);
     }
 }
