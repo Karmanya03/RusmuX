@@ -15,8 +15,8 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 kernel=$(uname -s)
 version=$(cat "$root/VERSION")
 binary="$root/rusmux"
-if [ ! -x "$binary" ]; then
-    printf 'RusmuX binary missing or not executable in %s\n' "$root" >&2
+if [ ! -f "$binary" ]; then
+    printf 'RusmuX binary missing from %s\n' "$root" >&2
     exit 1
 fi
 if [ ! -f "$root/assets/icons/rusmux-256.png" ]; then

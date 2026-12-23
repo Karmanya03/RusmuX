@@ -138,6 +138,22 @@ Windows packages include `rusmux.exe`, its adjacent `asInvoker` manifest, a ZIP 
 
 Release builds are configured to publish target-specific CycloneDX SBOMs and GitHub Sigstore attestations for provenance and SBOMs. After a release is built with this workflow, verify a downloaded asset with `gh attestation verify <asset> --repo Karmanya03/RusmuX`. These attestations improve traceability but do not replace Authenticode signatures, macOS notarization, or detached Linux release signatures.
 
+### Update an existing install
+
+If RusmuX is already installed, the update script downloads the latest release, verifies its SHA-256 checksum, and overwrites the existing binary, icons, and app bundle (or Windows executable and manifest) in place. Preferences, workspace, and local history are left untouched. On Linux/macOS:
+
+```sh
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/update-release.sh | sh
+```
+
+On Windows PowerShell (close any running RusmuX windows first):
+
+```powershell
+irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/update-windows.ps1 | iex
+```
+
+To refresh the system `x-terminal-emulator` copy on Linux as well, pass `--set-default` (`... | sh -s -- --set-default`). To pin a specific release, pass `--version 2.4.0` on Linux/macOS or run the Windows script with `-Version 2.4.0`. Review the downloaded script before running it; like the installer, checksum verification detects accidental corruption but is not a publisher signature.
+
 ### Build from source
 
 For development, install Git, Rust 1.88+, and a working desktop development environment. On Windows, install the MSVC C++ build tools and Rust's `x86_64-pc-windows-msvc` target. Windows builds choose PowerShell 7, Windows PowerShell, then Command Prompt when no shell is specified. Linux and macOS builds use `$SHELL` when it points to a valid shell, otherwise the login shell from `/etc/passwd`, otherwise the platform fallback list (zsh on macOS; bash, zsh, fish, then sh on Linux).
