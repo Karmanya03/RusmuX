@@ -70,6 +70,11 @@ if [ -x "$HOME/.local/bin/rusmux" ]; then
 elif [ -x "$HOME/Applications/Rusmux.app/Contents/MacOS/rusmux" ]; then
     existing="$HOME/Applications/Rusmux.app/Contents/MacOS/rusmux"
 fi
+active_command=$(command -v rusmux 2>/dev/null || true)
+system_copy=
+if [ -x /usr/local/bin/rusmux ]; then
+    system_copy=/usr/local/bin/rusmux
+fi
 
 old_version=
 if [ -n "$existing" ]; then
@@ -138,4 +143,17 @@ if [ "$SET_DEFAULT" -eq 1 ]; then
 else
     sh ./install-binary.sh
 fi
-printf 'RusmuX %s is ready. Restart any open RusmuX windows to use the new version.\n' "$VERSION"
+installed_version=$("$HOME/.local/bin/rusmux" --version 2>/dev/null | sed -n 's/.* \([0-9][0-9A-Za-z.-]*\)$/\1/p' | head -n 1 || true)
+if [ -n "$installed_version" ]; then
+    printf 'RusmuX %s is ready. Restart any open RusmuX windows to use the new version.\n' "$installed_version"
+else
+    printf 'RusmuX %s is ready. Restart any open RusmuX windows to use the new version.\n' "$VERSION"
+fi
+if [ "$SET_DEFAULT" -eq 0 ]; then
+    if [ -n "$system_copy" ]; then
+        printf 'Note: a system copy exists at %s and was not updated; rerun with --set-default to refresh it.\n' "$system_copy" >&2
+    fi
+    if [ -n "$active_command" ] && [ "$active_command" != "$HOME/.local/bin/rusmux" ] && [ "$active_command" != "$HOME/Applications/Rusmux.app/Contents/MacOS/rusmux" ]; then
+        printf 'Note: rusmux currently resolves to %s; update that copy or adjust PATH so the new binary is used.\n' "$active_command" >&2
+    fi
+fi

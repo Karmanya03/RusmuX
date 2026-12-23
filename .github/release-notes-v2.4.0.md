@@ -5,8 +5,19 @@ RusmuX 2.4.0 adds a curated terminal font picker, session continuity preferences
 ### Fonts
 
 - New **Font** preference (Appearance) cycles through ordinary monospace families discovered in standard system and user font folders: Cascadia Mono, Cascadia Code, Consolas, Lucida Console, JetBrains Mono, Fira Code, Source Code Pro, IBM Plex Mono, Roboto Mono, Hack, Inconsolata, Anonymous Pro, Droid Sans Mono, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, Ubuntu Mono, Cousine, Menlo, SF Mono, and Monaco.
-- The default is **Auto**, which picks a decent platform font: Cascadia Mono on Windows, SF Mono/Menlo on macOS, and JetBrains Mono or DejaVu Sans Mono on Linux (when installed), with a bounded fallback chain for missing glyphs.
+- The default is **Auto**, which prefers Noto Sans Mono when installed, then falls back to Cascadia Mono on Windows, SF Mono/Menlo on macOS, and JetBrains Mono or Liberation Mono on Linux, with a bounded fallback chain for missing glyphs.
+- Fallback glyphs are scaled to the primary font's x-height/cap-height so mixed-font characters stay visually even, and primary glyphs use native side bearings instead of per-glyph ink centering.
 - `RUSMUX_FONT` still overrides the preference with a direct TTF/OTF path.
+
+### Rendering fixes
+
+- Fixed terminal cell height calculation: swash reports `descent` as a positive distance below the baseline, and the cell previously subtracted it. Cells now reserve ascent + descent + leading across the loaded font chain, so descenders are no longer clipped or overwritten by the next row's background fill.
+- Wide characters now paint both cells of their background span without overwriting the glyph.
+- Cell width now matches the font's advance width instead of adding an extra pixel per cell.
+
+### Update scripts
+
+- Added `scripts/update-release.sh` (Linux/macOS) and `scripts/update-windows.ps1` (Windows) to verify and overwrite an existing installation in place with the latest or pinned release, plus one-line update commands in the README. The Unix updater verifies the installed version after writing and warns if `rusmux` resolves to a different copy such as `/usr/local/bin/rusmux`.
 
 ### Session continuity
 

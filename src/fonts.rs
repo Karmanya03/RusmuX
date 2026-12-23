@@ -89,7 +89,13 @@ pub const FONT_FAMILIES: &[FontFamily] = &[
     },
     FontFamily {
         name: "Noto Sans Mono",
-        files: &["NotoSansMono-Regular.ttf", "NotoSansMono-Regular.otf"],
+        files: &[
+            "NotoSansMono-Regular.ttf",
+            "NotoSansMono-Regular.otf",
+            "NotoSansMono[wdth,wght].ttf",
+            "NotoSansMono-VariableFont_wdth,wght.ttf",
+            "NotoSansMono-VF.ttf",
+        ],
     },
     FontFamily {
         name: "Ubuntu Mono",
@@ -127,6 +133,7 @@ fn platform_default_order() -> &'static [&'static str] {
     #[cfg(windows)]
     {
         &[
+            "Noto Sans Mono",
             "Cascadia Mono",
             "Cascadia Code",
             "Consolas",
@@ -135,9 +142,7 @@ fn platform_default_order() -> &'static [&'static str] {
             "Fira Code",
             "Source Code Pro",
             "Hack",
-            "DejaVu Sans Mono",
             "Liberation Mono",
-            "Noto Sans Mono",
             "Ubuntu Mono",
             "IBM Plex Mono",
             "Roboto Mono",
@@ -145,6 +150,7 @@ fn platform_default_order() -> &'static [&'static str] {
             "Anonymous Pro",
             "Droid Sans Mono",
             "Cousine",
+            "DejaVu Sans Mono",
             "Menlo",
             "SF Mono",
             "Monaco",
@@ -153,6 +159,7 @@ fn platform_default_order() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
     {
         &[
+            "Noto Sans Mono",
             "SF Mono",
             "Menlo",
             "Monaco",
@@ -162,9 +169,7 @@ fn platform_default_order() -> &'static [&'static str] {
             "Fira Code",
             "Source Code Pro",
             "Hack",
-            "DejaVu Sans Mono",
             "Liberation Mono",
-            "Noto Sans Mono",
             "Ubuntu Mono",
             "IBM Plex Mono",
             "Roboto Mono",
@@ -172,6 +177,7 @@ fn platform_default_order() -> &'static [&'static str] {
             "Anonymous Pro",
             "Droid Sans Mono",
             "Cousine",
+            "DejaVu Sans Mono",
             "Consolas",
             "Lucida Console",
         ]
@@ -179,10 +185,9 @@ fn platform_default_order() -> &'static [&'static str] {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         &[
-            "JetBrains Mono",
-            "DejaVu Sans Mono",
-            "Liberation Mono",
             "Noto Sans Mono",
+            "JetBrains Mono",
+            "Liberation Mono",
             "Ubuntu Mono",
             "Fira Code",
             "Source Code Pro",
@@ -193,6 +198,7 @@ fn platform_default_order() -> &'static [&'static str] {
             "Droid Sans Mono",
             "Anonymous Pro",
             "Cousine",
+            "DejaVu Sans Mono",
             "Cascadia Mono",
             "Cascadia Code",
             "Consolas",

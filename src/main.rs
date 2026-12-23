@@ -756,6 +756,7 @@ struct CachedGlyph {
     width: usize,
     height: usize,
     alpha: Vec<u8>,
+    fallback: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1818,7 +1819,7 @@ fn main() -> Result<()> {
     };
     let available_fonts = fonts::discover_fonts();
     let (font, active_font_name) = load_font(&settings.font_family, &available_fonts)?;
-    let metric = measure_cell(&font[0], f32::from(settings.font_size));
+    let metric = measure_cell(&font, f32::from(settings.font_size));
     let size = window.inner_size();
     let padding = u32::from(settings.window_padding);
     let (cols, rows) = grid_size(size, metric, padding, settings.show_scrollbar);
@@ -3023,7 +3024,7 @@ impl App {
 
     fn top_bar(&self, width: u32) -> TopBarLayout {
         let font_size = chrome_font_size(self.settings.font_size);
-        let metric = measure_cell(&self.font[0], font_size);
+        let metric = measure_cell(&self.font, font_size);
         top_bar_layout(width, metric, font_size)
     }
 
@@ -3082,7 +3083,7 @@ impl App {
             return;
         }
         self.settings.font_size = size;
-        self.metric = measure_cell(&self.font[0], f32::from(size));
+        self.metric = measure_cell(&self.font, f32::from(size));
         self.glyph_cache.clear();
         let window_size = self.window.inner_size();
         self.resize(window_size);
@@ -3094,7 +3095,7 @@ impl App {
         let (font, active_font_name) = load_font(family, &self.available_fonts)?;
         self.font = font;
         self.active_font_name = active_font_name;
-        self.metric = measure_cell(&self.font[0], f32::from(self.settings.font_size));
+        self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
         self.glyph_cache.clear();
         let window_size = self.window.inner_size();
         self.resize(window_size);
@@ -4311,7 +4312,7 @@ impl App {
                     .font_size
                     .saturating_add_signed(direction)
                     .clamp(10, 32);
-                self.metric = measure_cell(&self.font[0], f32::from(self.settings.font_size));
+                self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
                 self.glyph_cache.clear();
                 let size = self.window.inner_size();
                 self.resize(size);
@@ -5209,9 +5210,9 @@ impl App {
         let tab_names = self.tab_display_names();
         let bar = self.top_bar(size.width);
         let ui_font_size = f32::from(self.settings.font_size).clamp(11.0, 15.0);
-        let ui_metric = measure_cell(&self.font[0], ui_font_size);
+        let ui_metric = measure_cell(&self.font, ui_font_size);
         let banner_font_size = f32::from(self.settings.font_size).clamp(11.0, 16.0);
-        let banner_metric = measure_cell(&self.font[0], banner_font_size);
+        let banner_metric = measure_cell(&self.font, banner_font_size);
         let notice_text = self.active_notice().map(str::to_owned);
         let renderer_label = self.renderer.status_label();
         let pixel_count = (size.width as usize)
@@ -7174,13 +7175,14 @@ fn draw_terminal_pane(
                 continue;
             }
             let (fg, bg, is_link, underline) = style_for(cell, col);
+            let cell_span = if cell.is_wide() { 2 } else { 1 };
             fill_rect(
                 buffer,
                 size.width,
                 size.height,
                 x,
                 y,
-                metric.width,
+                metric.width.saturating_mul(cell_span),
                 metric.height,
                 bg,
             );
@@ -7902,17 +7904,43 @@ fn load_font_file(path: &std::path::Path) -> Result<FontFace> {
     Ok(FontFace { bytes, offset, key })
 }
 
-fn measure_cell(font: &FontFace, font_size: f32) -> CellMetric {
-    let font = font.as_ref();
-    let metrics = font.metrics(&[]).scale(font_size);
-    let glyph_metrics = font.glyph_metrics(&[]).scale(font_size);
-    let m = font.charmap().map('M');
+/// Swash reports `descent` as a positive distance below the baseline.
+/// The cell must reserve ascent + descent (+ leading) so descenders are not
+/// overwritten by the next row's background fill.
+fn cell_vertical_metrics(ascent: f32, descent: f32, leading: f32, font_size: f32) -> (u32, u32) {
+    let ascent_px = ascent.max(0.0).ceil() as u32;
+    let descent_px = descent.max(0.0).ceil() as u32;
+    let leading_px = leading.max(0.0).ceil() as u32;
+    let height = ascent_px
+        .saturating_add(descent_px)
+        .saturating_add(leading_px)
+        .max(font_size.max(1.0).ceil() as u32);
+    (height, ascent_px)
+}
+
+fn measure_cell(fonts: &[FontFace], font_size: f32) -> CellMetric {
+    let primary = fonts[0].as_ref();
+    let metrics = primary.metrics(&[]).scale(font_size);
+    let glyph_metrics = primary.glyph_metrics(&[]).scale(font_size);
+    let m = primary.charmap().map('M');
+    let advance = glyph_metrics.advance_width(m);
+    let width = if advance.is_finite() && advance > 0.0 {
+        advance.ceil() as u32
+    } else {
+        (font_size * 0.6).ceil() as u32
+    };
+    let mut ascent = metrics.ascent.max(0.0);
+    let mut descent = metrics.descent.max(0.0);
+    for face in fonts.iter().skip(1) {
+        let fallback = face.as_ref().metrics(&[]).scale(font_size);
+        ascent = ascent.max(fallback.ascent.max(0.0));
+        descent = descent.max(fallback.descent.max(0.0));
+    }
+    let (height, baseline) = cell_vertical_metrics(ascent, descent, metrics.leading, font_size);
     CellMetric {
-        width: glyph_metrics.advance_width(m).ceil() as u32 + 1,
-        height: (metrics.ascent - metrics.descent + metrics.leading)
-            .ceil()
-            .max(font_size) as u32,
-        baseline: metrics.ascent.ceil() as u32,
+        width: width.max(1),
+        height,
+        baseline,
     }
 }
 
@@ -7939,8 +7967,16 @@ fn draw_char(
     let glyph = cache
         .entry(key)
         .or_insert_with(|| rasterize_glyph(fonts, scale_context, ch, bold, font_size));
-    let centered = ((cell.width as i32 - glyph.width as i32) / 2).max(0);
-    let ox = x as i32 + centered + glyph.left;
+    let centered = if glyph.fallback {
+        ((cell.width as i32 - glyph.width as i32) / 2).max(0)
+    } else {
+        0
+    };
+    let ox = if glyph.fallback {
+        x as i32 + centered
+    } else {
+        x as i32 + glyph.left
+    };
     let oy = y as i32 + cell.baseline as i32 - glyph.top;
     for gy in 0..glyph.height {
         for gx in 0..glyph.width {
@@ -7967,6 +8003,30 @@ fn draw_char(
     }
 }
 
+fn normalized_font_scale(primary_reference: f32, fallback_reference: f32) -> f32 {
+    if primary_reference > 0.0 && fallback_reference > 0.0 {
+        (primary_reference / fallback_reference).clamp(0.75, 1.25)
+    } else {
+        1.0
+    }
+}
+
+fn fallback_font_scale(primary: &FontFace, fallback: &FontFace, font_size: f32) -> f32 {
+    let primary_metrics = primary.as_ref().metrics(&[]).scale(font_size);
+    let fallback_metrics = fallback.as_ref().metrics(&[]).scale(font_size);
+    let primary_reference = if primary_metrics.x_height > 0.0 {
+        primary_metrics.x_height
+    } else {
+        primary_metrics.cap_height
+    };
+    let fallback_reference = if fallback_metrics.x_height > 0.0 {
+        fallback_metrics.x_height
+    } else {
+        fallback_metrics.cap_height
+    };
+    normalized_font_scale(primary_reference, fallback_reference)
+}
+
 fn rasterize_glyph(
     fonts: &[FontFace],
     context: &mut ScaleContext,
@@ -7974,12 +8034,20 @@ fn rasterize_glyph(
     bold: bool,
     font_size: f32,
 ) -> CachedGlyph {
-    let font = fonts
+    let font_index = fonts
         .iter()
-        .find(|font| font.as_ref().charmap().map(ch) != 0)
-        .unwrap_or(&fonts[0]);
+        .position(|font| font.as_ref().charmap().map(ch) != 0)
+        .unwrap_or(0);
+    let font = &fonts[font_index];
     let glyph_id = font.as_ref().charmap().map(ch);
-    rasterize_glyph_id(font, context, glyph_id, bold, font_size)
+    let render_size = if font_index == 0 {
+        font_size
+    } else {
+        font_size * fallback_font_scale(&fonts[0], font, font_size)
+    };
+    let mut glyph = rasterize_glyph_id(font, context, glyph_id, bold, render_size);
+    glyph.fallback = font_index != 0;
+    glyph
 }
 
 fn rasterize_glyph_id(
@@ -8003,6 +8071,7 @@ fn rasterize_glyph_id(
             width: 0,
             height: 0,
             alpha: Vec::new(),
+            fallback: false,
         };
     };
     if image.content != swash::scale::image::Content::Mask {
@@ -8012,6 +8081,7 @@ fn rasterize_glyph_id(
             width: 0,
             height: 0,
             alpha: Vec::new(),
+            fallback: false,
         };
     }
     CachedGlyph {
@@ -8020,6 +8090,7 @@ fn rasterize_glyph_id(
         width: image.placement.width as usize,
         height: image.placement.height as usize,
         alpha: image.data,
+        fallback: false,
     }
 }
 
@@ -8128,18 +8199,34 @@ mod security_tests {
     use super::{
         CellMetric, HyperlinkSpan, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT, TAB_BAR_HEIGHT,
         TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
-        concise_tab_title, cursor_key_bytes, cursor_style_kind, effective_high_contrast,
-        encode_mouse_event, find_screen_matches, fit_text, grid_size, hyperlink_contains,
-        is_multiline_paste, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
-        sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
-        scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
-        should_trim_working_set, top_bar_layout, unique_tab_names, validate_hyperlink_uri,
-        visible_hyperlink_ranges, wrap_text,
+        cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_style_kind,
+        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, grid_size,
+        hyperlink_contains, is_multiline_paste, modal_rect, normalize_tab_name,
+        normalized_font_scale, paste_line_count, percentile_ms, sanitize_paste_text,
+        sanitize_snapshot_line, sanitize_window_title, scrollback_snapshot_from_parser,
+        scrollbar_thumb_position, settings, should_throttle_child, should_trim_working_set,
+        top_bar_layout, unique_tab_names, validate_hyperlink_uri, visible_hyperlink_ranges,
+        wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
     use winit::dpi::PhysicalSize;
     use winit::keyboard::NamedKey;
+
+    #[test]
+    fn cell_height_reserves_positive_descent_and_clamps_fallback_scale() {
+        let (height, baseline) = cell_vertical_metrics(13.1, 3.1, 0.0, 15.0);
+        assert_eq!(baseline, 14);
+        assert_eq!(height, 14 + 4);
+        assert!(height > baseline);
+        let (height, baseline) = cell_vertical_metrics(10.0, 2.0, 1.0, 12.0);
+        assert_eq!(height, 13);
+        assert_eq!(baseline, 10);
+        assert!((normalized_font_scale(10.0, 10.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalized_font_scale(10.0, 20.0) - 0.75).abs() < f32::EPSILON);
+        assert!((normalized_font_scale(20.0, 10.0) - 1.25).abs() < f32::EPSILON);
+        assert!((normalized_font_scale(0.0, 10.0) - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn split_widths_follow_ratio_and_keep_both_panes_visible() {
