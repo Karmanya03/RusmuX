@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/RusmuX-Logo.png" alt="RusmuX logo" width="220" />
+  <img src="assets/RusmuX-Banner.png" alt="RusmuX logo" width="220" />
 
   # RusmuX
 
