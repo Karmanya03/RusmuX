@@ -143,8 +143,12 @@ impl Settings {
             return Ok(Self::default());
         }
         let source = storage::read_limited_string(path, MAX_PREFERENCES_BYTES, "preferences file")?;
-        let settings: Self = toml::from_str(&source)
+        let mut settings: Self = toml::from_str(&source)
             .with_context(|| format!("parsing preferences file {}", path.display()))?;
+        if !fonts::is_known_font_name(&settings.font_family) {
+            eprintln!("rusmux: saved font family is no longer supported; using auto");
+            settings.font_family = "auto".into();
+        }
         settings.validate()?;
         Ok(settings)
     }
@@ -379,6 +383,24 @@ mod tests {
         assert!(loaded.bell_enabled);
         assert!(loaded.restore_session);
         assert!(!loaded.restore_scrollback);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn removed_saved_font_family_falls_back_to_auto_and_keeps_other_options() {
+        let path = std::env::temp_dir().join(format!(
+            "rusmux-settings-removed-font-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "font_family = \"DejaVu Sans Mono\"\nfont_size = 18\nhigh_contrast = true\n",
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.font_family, "auto");
+        assert_eq!(loaded.font_size, 18);
+        assert!(loaded.high_contrast);
         std::fs::remove_file(path).unwrap();
     }
 

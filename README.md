@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Linux, macOS, and Windows">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-2.4.0-green" alt="Version 2.4.0">
+    <img src="https://img.shields.io/badge/version-2.5.0-green" alt="Version 2.5.0">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 2.4.0 adds a curated font picker with a decent platform-aware default, a real session-continuity preference (layout, working directories, and an opt-in plain-text scrollback restore), and a round of everyday terminal features: new tabs and splits inherit the active shell's directory, visual bell, clear scrollback, `Ctrl+Wheel` font zoom, middle-click tab close, previous/next search navigation, and wheel-to-arrow scrolling in full-screen programs. It also fixes the menu Quit path so the workspace is saved and child shells are terminated before exit. These build on 2.3.0's non-overlapping UI, Kitty-style bindings, input lock, safe diagnostics copy, and OSC 8 confirmation. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
+RusmuX 2.5.0 fixes terminal font rendering: all glyphs rasterize at one consistent point size and shared baseline, and the glyph cache now separates text sizes so the terminal, top bar, preferences, and banner never reuse glyphs drawn for another size. The DejaVu Sans Mono family and DejaVu fallback paths are removed. The release also hides invisible Unicode format characters that previously drew missing-glyph boxes, makes quick actions fall back to the detected system shell when `--shell` names a non-shell program, and refreshes the logo and banner artwork. These build on 2.4.0's font picker, session continuity, and everyday terminal features. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
 
 ## What it can do
 
@@ -40,7 +40,7 @@ RusmuX 2.4.0 adds a curated font picker with a decent platform-aware default, a 
 - Restore the last window's tab/split layout, custom tab names, split proportions, active tab/pane, and shell working directories at startup; each restored pane starts a fresh shell. Enable or disable this in Preferences under **Session** (`Restore session`, on by default). Working-directory restore uses OSC 7 reports from the shell integrations documented below. Optionally enable **Restore scrollback** to reopen each pane with a bounded plain-text tail of its previous output (off by default because terminal output can contain sensitive text).
 - Group OSC 133 shell-integration commands with their exit status and duration (`Ctrl+Shift+B` opens recent blocks).
 - Search saved local command/output excerpts (`Ctrl+Shift+H`); local history capture is opt-in in preferences.
-- Pick a readable terminal font in preferences from available curated monospace families (Cascadia Mono/Code, Consolas, Lucida Console, JetBrains Mono, Fira Code, Source Code Pro, IBM Plex Mono, Roboto Mono, Hack, Inconsolata, Anonymous Pro, Droid Sans Mono, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, Ubuntu Mono, Cousine, Menlo, SF Mono, and Monaco). The default **Auto** choice prefers Noto Sans Mono when installed, then falls back to a sensible platform font (Cascadia Mono on Windows, SF Mono/Menlo on macOS, JetBrains Mono or Liberation Mono on Linux) and keeps a bounded chain for missing glyphs. Cell metrics reserve ascent and descent correctly, and fallback glyphs are normalized to the primary font's size so characters stay evenly sized.
+- Pick a readable terminal font in preferences from available curated monospace families (Cascadia Mono/Code, Consolas, Lucida Console, JetBrains Mono, Fira Code, Source Code Pro, IBM Plex Mono, Roboto Mono, Hack, Inconsolata, Anonymous Pro, Droid Sans Mono, Liberation Mono, Noto Sans Mono, Ubuntu Mono, Cousine, Menlo, SF Mono, and Monaco). The default **Auto** choice prefers Noto Sans Mono when installed, then falls back to a sensible platform font (Cascadia Mono on Windows, SF Mono/Menlo on macOS, JetBrains Mono or Liberation Mono on Linux) and keeps a bounded chain for missing glyphs. Cell metrics reserve ascent and descent correctly, and fallback glyphs render at the same point size and baseline as the primary font so characters keep even height and alignment.
 - Customize the window and terminal in the built-in preferences panel (`Ctrl+,`): theme presets (Midnight, Matrix, Cyberpunk, Nord, Catppuccin, Dracula, Paper), font family, font size, window padding, cursor shape, scrollbar visibility, background/foreground/accent colors, window decorations, remembered window size, copy-on-select, scrollback limit, bell, startup banner, high contrast, local history, restore session, and restore scrollback. Scrollable Help (`F1`) lists keys and About; all panels are centred cards with a dim backdrop, are mutually exclusive, and never overlap the top bar.
 - Open new tabs and split panes in the active shell's reported working directory, clear the active pane's scrollback with `Ctrl+Shift+K` (Edit > Clear Scrollback), and close a tab with a middle-click on its tab label.
 - Ring a brief visual bell border for `BEL` or `ESC g` output; it can be turned off in preferences. In full-screen programs that do not request mouse reporting, the mouse wheel sends Up/Down arrow keys.
@@ -118,7 +118,7 @@ The installer detects Linux/macOS and CPU architecture, downloads the matching r
 
 ```sh
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.4.0/scripts/install-release.sh \
+  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.5.0/scripts/install-release.sh \
   -o install-rusmux.sh
 less install-rusmux.sh
 sh install-rusmux.sh
@@ -134,7 +134,7 @@ Remove the reviewed bootstrap script afterward with `rm install-rusmux.sh`.
 
 The GNU Linux archives are built on Ubuntu 22.04 for a broad glibc baseline. The `linux-x86_64-musl` archive is dynamically linked to musl; it still needs the Linux desktop libraries supplied by the system. It is not a fully static, dependency-free GUI binary. RusmuX publishes Linux x86_64 GNU and musl, Linux ARM64 GNU, and macOS Intel and Apple Silicon archives. Unsupported OS/CPU combinations get a clear installer error.
 
-Windows packages include `rusmux.exe`, its adjacent `asInvoker` manifest, a ZIP archive, and a per-user setup executable with an optional desktop shortcut. Both installation paths use `%LOCALAPPDATA%\Programs\RusmuX` and do not request administrator privileges. The archive and setup executable are not Authenticode-signed; checksums do not authenticate their publisher. To install the latest published release from PowerShell, run `irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/install-windows.ps1 | iex`. This adds the install directory to your user PATH; open a new PowerShell window and run `rusmux`. The setup executable can also create a desktop shortcut. If the v2.4.0 release is not published yet, download the ZIP or setup executable from the latest available [GitHub Release](https://github.com/Karmanya03/RusmuX/releases).
+Windows packages include `rusmux.exe`, its adjacent `asInvoker` manifest, a ZIP archive, and a per-user setup executable with an optional desktop shortcut. Both installation paths use `%LOCALAPPDATA%\Programs\RusmuX` and do not request administrator privileges. The archive and setup executable are not Authenticode-signed; checksums do not authenticate their publisher. To install the latest published release from PowerShell, run `irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/install-windows.ps1 | iex`. This adds the install directory to your user PATH; open a new PowerShell window and run `rusmux`. The setup executable can also create a desktop shortcut. If the v2.5.0 release is not published yet, download the ZIP or setup executable from the latest available [GitHub Release](https://github.com/Karmanya03/RusmuX/releases).
 
 Release builds are configured to publish target-specific CycloneDX SBOMs and GitHub Sigstore attestations for provenance and SBOMs. After a release is built with this workflow, verify a downloaded asset with `gh attestation verify <asset> --repo Karmanya03/RusmuX`. These attestations improve traceability but do not replace Authenticode signatures, macOS notarization, or detached Linux release signatures.
 
@@ -152,7 +152,7 @@ On Windows PowerShell (close any running RusmuX windows first):
 irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/update-windows.ps1 | iex
 ```
 
-To refresh the system `x-terminal-emulator` copy on Linux as well, pass `--set-default` (`... | sh -s -- --set-default`). If a system copy exists at `/usr/local/bin/rusmux` or `rusmux` resolves to another path, the updater warns you to refresh it instead of silently leaving an older command in place. To pin a specific release, pass `--version 2.4.0` on Linux/macOS or run the Windows script with `-Version 2.4.0`. Review the downloaded script before running it; like the installer, checksum verification detects accidental corruption but is not a publisher signature.
+To refresh the system `x-terminal-emulator` copy on Linux as well, pass `--set-default` (`... | sh -s -- --set-default`). If a system copy exists at `/usr/local/bin/rusmux` or `rusmux` resolves to another path, the updater warns you to refresh it instead of silently leaving an older command in place. To pin a specific release, pass `--version 2.5.0` on Linux/macOS or run the Windows script with `-Version 2.5.0`. Review the downloaded script before running it; like the installer, checksum verification detects accidental corruption but is not a publisher signature.
 
 ### Build from source
 

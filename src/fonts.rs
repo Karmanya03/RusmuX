@@ -80,10 +80,6 @@ pub const FONT_FAMILIES: &[FontFamily] = &[
         files: &["DroidSansMono.ttf"],
     },
     FontFamily {
-        name: "DejaVu Sans Mono",
-        files: &["DejaVuSansMono.ttf"],
-    },
-    FontFamily {
         name: "Liberation Mono",
         files: &["LiberationMono-Regular.ttf"],
     },
@@ -150,7 +146,6 @@ fn platform_default_order() -> &'static [&'static str] {
             "Anonymous Pro",
             "Droid Sans Mono",
             "Cousine",
-            "DejaVu Sans Mono",
             "Menlo",
             "SF Mono",
             "Monaco",
@@ -177,7 +172,6 @@ fn platform_default_order() -> &'static [&'static str] {
             "Anonymous Pro",
             "Droid Sans Mono",
             "Cousine",
-            "DejaVu Sans Mono",
             "Consolas",
             "Lucida Console",
         ]
@@ -198,7 +192,6 @@ fn platform_default_order() -> &'static [&'static str] {
             "Droid Sans Mono",
             "Anonymous Pro",
             "Cousine",
-            "DejaVu Sans Mono",
             "Cascadia Mono",
             "Cascadia Code",
             "Consolas",

@@ -44,6 +44,18 @@ A focused review of the font picker, session continuity, and new terminal action
 
 The 2026-12-23 `cargo audit` rerun against the 2.4.0 lockfile (394 dependencies) again found no known vulnerabilities and the same four unmaintained-dependency maintenance warnings listed below.
 
+## 2.5.0 security and stability review (2026-12-24)
+
+A font-rendering and stress-test pass over 2.5.0 found and fixed these issues:
+
+- The glyph cache key did not include the font size, so text drawn at different sizes in one frame (terminal, top bar, preferences, banner) could reuse glyphs rasterized for another size. This caused uneven glyph heights and overlapping text at large font sizes. The cache key now includes the point size for single and shaped glyphs, and the cache is still cleared on font or size change.
+- Fallback glyphs now rasterize at the same point size and shared baseline as the primary font. The earlier x-height scaling could make fallback characters look larger or smaller than primary characters. Monospace fallback faces keep their native side bearings; only proportional fallback faces are centered in the cell.
+- The DejaVu Sans Mono family and DejaVu fallback paths were removed from the curated font list and fallback chain.
+- Invisible Unicode format, bidi-control, and variation-selector characters are no longer drawn as missing-glyph boxes over neighboring text.
+- Quick actions now ignore a `--shell` override that names a non-shell program and fall back to the detected system shell, so the fixed allowlisted commands are still run by a real shell.
+
+The 2026-12-24 stress run covered the release binary with WGPU and software rendering, Unicode and fallback glyph sweeps at font sizes 10 to 32, color and cursor sequences, malformed and random bytes, Kitty graphics payloads, alternate screen, scrollback, search, settings, palette, tab and split management, rename, input lock, mouse selection and copy, window maximize, and font cycling. No crash was observed after the fixes above.
+
 ## Audit snapshot
 
 The audit on 2026-12-22 ran `cargo audit` against the RusmuX 2.2.0 development lockfile (394 resolved crate dependencies). It found **no known vulnerable advisories** and four informational unmaintained-dependency warnings. None has a fixed version listed by RustSec:

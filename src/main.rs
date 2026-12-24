@@ -756,16 +756,17 @@ struct CachedGlyph {
     width: usize,
     height: usize,
     alpha: Vec<u8>,
-    fallback: bool,
+    center_horizontally: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GlyphKey {
-    Char(char, bool),
+    Char(char, bool, u32),
     Shaped {
         font_index: usize,
         glyph_id: u16,
         bold: bool,
+        size_bits: u32,
     },
 }
 
@@ -4525,11 +4526,14 @@ impl App {
     }
 
     fn action_shell(&self) -> shell::ShellProfile {
-        let profile = self
-            .default_shell
-            .as_ref()
-            .map(|program| shell::ShellProfile::new(program.clone()))
-            .unwrap_or_else(shell::detect);
+        // Quick actions need a real shell. Ignore a --shell override that
+        // points at a non-shell program such as a REPL or editor.
+        let profile = match self.default_shell.as_ref() {
+            Some(program) if shell::ShellKind::from_program(program) != shell::ShellKind::Other => {
+                shell::ShellProfile::new(program.clone())
+            }
+            _ => shell::detect(),
+        };
         if cfg!(windows) && profile.kind == shell::ShellKind::Cmd {
             return shell::ShellProfile::new("powershell.exe");
         }
@@ -7258,7 +7262,11 @@ fn draw_terminal_pane(
                 }
             }
             if !shaped {
-                for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                for ch in cell
+                    .contents()
+                    .chars()
+                    .filter(|ch| !ch.is_control() && !is_invisible_format_char(*ch))
+                {
                     draw_char(
                         font,
                         scale_context,
@@ -7352,7 +7360,11 @@ fn draw_terminal_pane(
                     accent,
                 );
                 if let Some(cell) = screen.cell(cursor_row, cursor_col) {
-                    for ch in cell.contents().chars().filter(|ch| !ch.is_control()) {
+                    for ch in cell
+                        .contents()
+                        .chars()
+                        .filter(|ch| !ch.is_control() && !is_invisible_format_char(*ch))
+                    {
                         draw_char(
                             font,
                             scale_context,
@@ -7405,6 +7417,25 @@ fn single_printable_char(cell: &vt100::Cell) -> Option<char> {
         (Some(ch), None) if ch.is_ascii_graphic() => Some(ch),
         _ => None,
     }
+}
+
+/// Format, bidi-control and variation-selector characters have no visible
+/// glyph. Skip them during drawing so they do not paint a missing-glyph box
+/// over adjacent text.
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    )
 }
 
 fn shape_text(
@@ -7460,6 +7491,7 @@ fn draw_shaped_run(
                 font_index: 0,
                 glyph_id: shaped.id,
                 bold,
+                size_bits: font_size.to_bits(),
             };
             if cache.len() >= 4096 && !cache.contains_key(&key) {
                 cache.clear();
@@ -7828,12 +7860,10 @@ fn load_font(
     };
     #[cfg(not(windows))]
     let fallback_paths = vec![
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
         PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
         PathBuf::from("/Library/Fonts/Menlo.ttc"),
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
         PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
     ];
@@ -7960,20 +7990,15 @@ fn draw_char(
     bold: bool,
     font_size: f32,
 ) {
-    let key = GlyphKey::Char(ch, bold);
+    let key = GlyphKey::Char(ch, bold, font_size.to_bits());
     if cache.len() >= 4096 && !cache.contains_key(&key) {
         cache.clear();
     }
     let glyph = cache
         .entry(key)
         .or_insert_with(|| rasterize_glyph(fonts, scale_context, ch, bold, font_size));
-    let centered = if glyph.fallback {
-        ((cell.width as i32 - glyph.width as i32) / 2).max(0)
-    } else {
-        0
-    };
-    let ox = if glyph.fallback {
-        x as i32 + centered
+    let ox = if glyph.center_horizontally {
+        x as i32 + ((cell.width as i32 - glyph.width as i32) / 2).max(0)
     } else {
         x as i32 + glyph.left
     };
@@ -8003,28 +8028,25 @@ fn draw_char(
     }
 }
 
-fn normalized_font_scale(primary_reference: f32, fallback_reference: f32) -> f32 {
-    if primary_reference > 0.0 && fallback_reference > 0.0 {
-        (primary_reference / fallback_reference).clamp(0.75, 1.25)
-    } else {
-        1.0
-    }
-}
-
-fn fallback_font_scale(primary: &FontFace, fallback: &FontFace, font_size: f32) -> f32 {
-    let primary_metrics = primary.as_ref().metrics(&[]).scale(font_size);
-    let fallback_metrics = fallback.as_ref().metrics(&[]).scale(font_size);
-    let primary_reference = if primary_metrics.x_height > 0.0 {
-        primary_metrics.x_height
-    } else {
-        primary_metrics.cap_height
+/// True when a fallback face uses the same cell advance as the primary face,
+/// so its glyphs can keep their native side bearings and stay on the grid.
+fn fallback_matches_cell(primary: &FontFace, fallback: &FontFace, font_size: f32) -> bool {
+    let advance = |font: &FontFace| -> f32 {
+        let font_ref = font.as_ref();
+        let glyph = font_ref.charmap().map('M');
+        if glyph == 0 {
+            return 0.0;
+        }
+        font_ref
+            .glyph_metrics(&[])
+            .scale(font_size)
+            .advance_width(glyph)
     };
-    let fallback_reference = if fallback_metrics.x_height > 0.0 {
-        fallback_metrics.x_height
-    } else {
-        fallback_metrics.cap_height
-    };
-    normalized_font_scale(primary_reference, fallback_reference)
+    let primary_advance = advance(primary);
+    let fallback_advance = advance(fallback);
+    primary_advance > 0.0
+        && fallback_advance > 0.0
+        && (fallback_advance - primary_advance).abs() <= primary_advance * 0.05 + 0.5
 }
 
 fn rasterize_glyph(
@@ -8040,13 +8062,9 @@ fn rasterize_glyph(
         .unwrap_or(0);
     let font = &fonts[font_index];
     let glyph_id = font.as_ref().charmap().map(ch);
-    let render_size = if font_index == 0 {
-        font_size
-    } else {
-        font_size * fallback_font_scale(&fonts[0], font, font_size)
-    };
-    let mut glyph = rasterize_glyph_id(font, context, glyph_id, bold, render_size);
-    glyph.fallback = font_index != 0;
+    let mut glyph = rasterize_glyph_id(font, context, glyph_id, bold, font_size);
+    glyph.center_horizontally =
+        font_index != 0 && !fallback_matches_cell(&fonts[0], font, font_size);
     glyph
 }
 
@@ -8071,7 +8089,7 @@ fn rasterize_glyph_id(
             width: 0,
             height: 0,
             alpha: Vec::new(),
-            fallback: false,
+            center_horizontally: false,
         };
     };
     if image.content != swash::scale::image::Content::Mask {
@@ -8081,7 +8099,7 @@ fn rasterize_glyph_id(
             width: 0,
             height: 0,
             alpha: Vec::new(),
-            fallback: false,
+            center_horizontally: false,
         };
     }
     CachedGlyph {
@@ -8090,7 +8108,7 @@ fn rasterize_glyph_id(
         width: image.placement.width as usize,
         height: image.placement.height as usize,
         alpha: image.data,
-        fallback: false,
+        center_horizontally: false,
     }
 }
 
@@ -8200,13 +8218,13 @@ mod security_tests {
         CellMetric, HyperlinkSpan, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT, TAB_BAR_HEIGHT,
         TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
         cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_style_kind,
-        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, grid_size,
-        hyperlink_contains, is_multiline_paste, modal_rect, normalize_tab_name,
-        normalized_font_scale, paste_line_count, percentile_ms, sanitize_paste_text,
-        sanitize_snapshot_line, sanitize_window_title, scrollback_snapshot_from_parser,
-        scrollbar_thumb_position, settings, should_throttle_child, should_trim_working_set,
-        top_bar_layout, unique_tab_names, validate_hyperlink_uri, visible_hyperlink_ranges,
-        wrap_text,
+        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, fonts,
+        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, load_font,
+        measure_cell, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
+        rasterize_glyph, sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
+        scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
+        should_trim_working_set, top_bar_layout, unique_tab_names, validate_hyperlink_uri,
+        visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
@@ -8214,7 +8232,7 @@ mod security_tests {
     use winit::keyboard::NamedKey;
 
     #[test]
-    fn cell_height_reserves_positive_descent_and_clamps_fallback_scale() {
+    fn cell_height_reserves_positive_descent_below_the_baseline() {
         let (height, baseline) = cell_vertical_metrics(13.1, 3.1, 0.0, 15.0);
         assert_eq!(baseline, 14);
         assert_eq!(height, 14 + 4);
@@ -8222,10 +8240,68 @@ mod security_tests {
         let (height, baseline) = cell_vertical_metrics(10.0, 2.0, 1.0, 12.0);
         assert_eq!(height, 13);
         assert_eq!(baseline, 10);
-        assert!((normalized_font_scale(10.0, 10.0) - 1.0).abs() < f32::EPSILON);
-        assert!((normalized_font_scale(10.0, 20.0) - 0.75).abs() < f32::EPSILON);
-        assert!((normalized_font_scale(20.0, 10.0) - 1.25).abs() < f32::EPSILON);
-        assert!((normalized_font_scale(0.0, 10.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn invisible_format_characters_are_skipped_but_letters_and_marks_are_kept() {
+        for ch in [
+            '\u{200b}', '\u{200d}', '\u{202e}', '\u{2066}', '\u{fe0f}', '\u{feff}',
+        ] {
+            assert!(
+                is_invisible_format_char(ch),
+                "expected skip for U+{:04X}",
+                ch as u32
+            );
+        }
+        for ch in ['A', '0', 'é', '\u{0301}', '漢', '─'] {
+            assert!(
+                !is_invisible_format_char(ch),
+                "expected draw for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn glyph_cache_key_differs_between_font_sizes() {
+        let small = super::GlyphKey::Char('A', false, 15.0f32.to_bits());
+        let large = super::GlyphKey::Char('A', false, 32.0f32.to_bits());
+        assert_ne!(small, large);
+        assert_eq!(small, super::GlyphKey::Char('A', false, 15.0f32.to_bits()));
+    }
+
+    #[test]
+    fn rasterizing_mixed_glyphs_at_many_sizes_stays_bounded() {
+        let available = fonts::discover_fonts();
+        if available.is_empty() {
+            return;
+        }
+        let Ok((fonts, _)) = load_font("auto", &available) else {
+            return;
+        };
+        let mut context = swash::scale::ScaleContext::new();
+        for size in [10.0f32, 13.0, 15.0, 20.0, 32.0] {
+            let metric = measure_cell(&fonts, size);
+            assert!(metric.width >= 1);
+            assert!(metric.height >= 1);
+            assert!(metric.baseline <= metric.height);
+            for ch in "AaMmeé0┌─┐█▓▒░λЖΩ✓→漢🙂".chars() {
+                let glyph = rasterize_glyph(&fonts, &mut context, ch, false, size);
+                assert!(
+                    glyph.width <= size as usize * 4 + 64,
+                    "glyph U+{:04X} width {} at size {size}",
+                    ch as u32,
+                    glyph.width
+                );
+                assert!(
+                    glyph.height <= size as usize * 4 + 64,
+                    "glyph U+{:04X} height {} at size {size}",
+                    ch as u32,
+                    glyph.height
+                );
+                assert_eq!(glyph.alpha.len(), glyph.width * glyph.height);
+            }
+        }
     }
 
     #[test]
