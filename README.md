@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/language-Rust-orange?logo=rust" alt="Built with Rust">
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Linux, macOS, and Windows">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-    <img src="https://img.shields.io/badge/version-2.5.0-green" alt="Version 2.5.0">
+    <img src="https://img.shields.io/badge/version-2.5.1-green" alt="Version 2.5.1">
   </p>
 
   **RusmuX** is a native-window terminal emulator written in Rust. It launches your shell in a pseudoterminal, parses terminal output, and draws it in a resizable desktop window.
@@ -22,7 +22,7 @@
 
 ## The honest opening
 
-RusmuX 2.5.0 fixes terminal font rendering: all glyphs rasterize at one consistent point size and shared baseline, and the glyph cache now separates text sizes so the terminal, top bar, preferences, and banner never reuse glyphs drawn for another size. The DejaVu Sans Mono family and DejaVu fallback paths are removed. The release also hides invisible Unicode format characters that previously drew missing-glyph boxes, makes quick actions fall back to the detected system shell when `--shell` names a non-shell program, and refreshes the logo and banner artwork. These build on 2.4.0's font picker, session continuity, and everyday terminal features. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
+RusmuX 2.5.1 fixes keyboard input after 2.5.0 stopped typing spaces: winit reports the spacebar as `NamedKey::Space` on Linux, macOS, and Windows, and text entry now accepts that form everywhere, including terminal input, search, quick-action palette, history search, and tab rename. This release also completes terminal key encoding for printable, shifted, special, and Unicode characters, Ctrl control bytes, BackTab, navigation keys with modifier parameters, application cursor mode, and F1 to F24 function keys. These build on 2.5.0's consistent font rendering, sessions, and everyday terminal features. Terminal cell and glyph drawing remains CPU-side; Kitty performance parity has not been measured.
 
 ## What it can do
 
@@ -30,7 +30,7 @@ RusmuX 2.5.0 fixes terminal font rendering: all glyphs rasterize at one consiste
 - Keep tab names and the window title short, concise and unique: shell paths become friendly names (`PowerShell`, `cmd`, `zsh`, `bash`, `fish`), duplicates get numeric suffixes (`PowerShell 2`), and the window title follows the active tab. Rename a tab with `F2` or `Ctrl+Shift+Alt+T` (up to 16 characters). Tab labels are clipped with an ellipsis when space is tight.
 - Use a two-row top bar: Session, Actions, Edit, View, and Help menus sit in the menu-bar row with the status pill on its right, and the clipped terminal tab strip sits in its own row below with the new-tab `+` button. Tab labels end with an ellipsis when space is tight. Menu dropdowns open below both rows, and menus close when another menu or panel opens or when you click outside.
 - Parse common VT-style output, alternate screens, ANSI attributes, 256-color and RGB cells, and bounded scrollback.
-- Handle keyboard navigation, plain `Ctrl+C` for terminal SIGINT, Kitty-style copy/paste (`Ctrl+Shift+C` / `Ctrl+Insert`, `Ctrl+Shift+V` / `Shift+Insert`), bracketed paste, and drag selection.
+- Handle keyboard navigation, plain `Ctrl+C` for terminal SIGINT, Kitty-style copy/paste (`Ctrl+Shift+C` / `Ctrl+Insert`, `Ctrl+Shift+V` / `Shift+Insert`), bracketed paste, and drag selection. Printable ASCII, shifted symbols, Unicode text, and the spacebar are sent as UTF-8; `Ctrl` letters and special characters emit their ASCII control bytes; arrows, Home/End, Insert/Delete, PageUp/PageDown, BackTab, and F1-F24 keys use standard xterm sequences, including modifier parameters and application cursor mode. Text fields in search, history search, the quick-action palette, and tab rename also accept spaces.
 - Lock terminal input with `Ctrl+Shift+L` (or View > Lock Terminal Input). While locked, typed keys, IME text, pastes, and mouse reports to the shell are blocked with a visible `INPUT LOCKED` pill; selection, copy, menus, and panels still work. `Ctrl+Shift+I` copies a short diagnostics snapshot with only app version, platform, shell family, renderer, tab count, and settings flags (no environment values, paths, command text, or output).
 - Support xterm mouse reporting (SGR, legacy and UTF-8 encodings; press, release, motion and wheel events) for terminal programs, with `Shift` held to keep local selection. Application cursor keys and DECSCUSR cursor styles (block, bar, underline) are supported too.
 - Report standard focus-in and focus-out events to the active pane when a program enables DEC private mode 1004; the reported mode is also available through DECRQM.
@@ -118,7 +118,7 @@ The installer detects Linux/macOS and CPU architecture, downloads the matching r
 
 ```sh
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.5.0/scripts/install-release.sh \
+  https://raw.githubusercontent.com/Karmanya03/RusmuX/v2.5.1/scripts/install-release.sh \
   -o install-rusmux.sh
 less install-rusmux.sh
 sh install-rusmux.sh
@@ -134,7 +134,7 @@ Remove the reviewed bootstrap script afterward with `rm install-rusmux.sh`.
 
 The GNU Linux archives are built on Ubuntu 22.04 for a broad glibc baseline. The `linux-x86_64-musl` archive is dynamically linked to musl; it still needs the Linux desktop libraries supplied by the system. It is not a fully static, dependency-free GUI binary. RusmuX publishes Linux x86_64 GNU and musl, Linux ARM64 GNU, and macOS Intel and Apple Silicon archives. Unsupported OS/CPU combinations get a clear installer error.
 
-Windows packages include `rusmux.exe`, its adjacent `asInvoker` manifest, a ZIP archive, and a per-user setup executable with an optional desktop shortcut. Both installation paths use `%LOCALAPPDATA%\Programs\RusmuX` and do not request administrator privileges. The archive and setup executable are not Authenticode-signed; checksums do not authenticate their publisher. To install the latest published release from PowerShell, run `irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/install-windows.ps1 | iex`. This adds the install directory to your user PATH; open a new PowerShell window and run `rusmux`. The setup executable can also create a desktop shortcut. If the v2.5.0 release is not published yet, download the ZIP or setup executable from the latest available [GitHub Release](https://github.com/Karmanya03/RusmuX/releases).
+Windows packages include `rusmux.exe`, its adjacent `asInvoker` manifest, a ZIP archive, and a per-user setup executable with an optional desktop shortcut. Both installation paths use `%LOCALAPPDATA%\Programs\RusmuX` and do not request administrator privileges. The archive and setup executable are not Authenticode-signed; checksums do not authenticate their publisher. To install the latest published release from PowerShell, run `irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/install-windows.ps1 | iex`. This adds the install directory to your user PATH; open a new PowerShell window and run `rusmux`. The setup executable can also create a desktop shortcut. If the v2.5.1 release is not published yet, download the ZIP or setup executable from the latest available [GitHub Release](https://github.com/Karmanya03/RusmuX/releases).
 
 Release builds are configured to publish target-specific CycloneDX SBOMs and GitHub Sigstore attestations for provenance and SBOMs. After a release is built with this workflow, verify a downloaded asset with `gh attestation verify <asset> --repo Karmanya03/RusmuX`. These attestations improve traceability but do not replace Authenticode signatures, macOS notarization, or detached Linux release signatures.
 
@@ -152,7 +152,7 @@ On Windows PowerShell (close any running RusmuX windows first):
 irm https://raw.githubusercontent.com/Karmanya03/RusmuX/main/scripts/update-windows.ps1 | iex
 ```
 
-To refresh the system `x-terminal-emulator` copy on Linux as well, pass `--set-default` (`... | sh -s -- --set-default`). If a system copy exists at `/usr/local/bin/rusmux` or `rusmux` resolves to another path, the updater warns you to refresh it instead of silently leaving an older command in place. To pin a specific release, pass `--version 2.5.0` on Linux/macOS or run the Windows script with `-Version 2.5.0`. Review the downloaded script before running it; like the installer, checksum verification detects accidental corruption but is not a publisher signature.
+To refresh the system `x-terminal-emulator` copy on Linux as well, pass `--set-default` (`... | sh -s -- --set-default`). If a system copy exists at `/usr/local/bin/rusmux` or `rusmux` resolves to another path, the updater warns you to refresh it instead of silently leaving an older command in place. To pin a specific release, pass `--version 2.5.1` on Linux/macOS or run the Windows script with `-Version 2.5.1`. Review the downloaded script before running it; like the installer, checksum verification detects accidental corruption but is not a publisher signature.
 
 ### Build from source
 

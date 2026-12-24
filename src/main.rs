@@ -1639,6 +1639,160 @@ fn cursor_key_bytes(named: &NamedKey, application_cursor: bool) -> Option<&'stat
     })
 }
 
+/// Text produced by a logical key. On Linux, macOS, and Windows, winit reports
+/// the spacebar as `NamedKey::Space` instead of `Key::Character(" ")`, so text
+/// entry must accept both forms.
+fn key_text(key: &Key) -> Option<&str> {
+    match key {
+        Key::Character(text) => Some(text.as_str()),
+        Key::Named(NamedKey::Space) => Some(" "),
+        _ => None,
+    }
+}
+
+/// Terminal modifier parameter for CSI/SS3 key sequences (xterm encoding).
+fn modifier_parameter(modifiers: ModifiersState) -> u8 {
+    let mut value = 1u8;
+    if modifiers.shift_key() {
+        value += 1;
+    }
+    if modifiers.alt_key() {
+        value += 2;
+    }
+    if modifiers.control_key() {
+        value += 4;
+    }
+    value
+}
+
+fn cursor_sequence(final_byte: char, application_cursor: bool, parameter: u8) -> Vec<u8> {
+    if parameter > 1 {
+        format!("\x1b[1;{parameter}{final_byte}").into_bytes()
+    } else if application_cursor {
+        format!("\x1bO{final_byte}").into_bytes()
+    } else {
+        format!("\x1b[{final_byte}").into_bytes()
+    }
+}
+
+fn tilde_sequence(number: u16, parameter: u8) -> Vec<u8> {
+    if parameter > 1 {
+        format!("\x1b[{number};{parameter}~").into_bytes()
+    } else {
+        format!("\x1b[{number}~").into_bytes()
+    }
+}
+
+fn function_sequence(final_byte: char, parameter: u8) -> Vec<u8> {
+    if parameter > 1 {
+        format!("\x1b[1;{parameter}{final_byte}").into_bytes()
+    } else {
+        format!("\x1bO{final_byte}").into_bytes()
+    }
+}
+
+fn control_byte(ch: char) -> Option<u8> {
+    match ch {
+        '@' => Some(0x00),
+        'a'..='z' => Some((ch as u8) - b'a' + 1),
+        'A'..='Z' => Some((ch as u8) - b'A' + 1),
+        '[' => Some(0x1b),
+        '\\' => Some(0x1c),
+        ']' => Some(0x1d),
+        '^' => Some(0x1e),
+        '_' => Some(0x1f),
+        '?' => Some(0x7f),
+        _ => None,
+    }
+}
+
+/// Encode a terminal keypress, including printable text, control characters,
+/// navigation keys, and function keys. Returns `None` when the key is a bare
+/// modifier or is reserved for an application shortcut.
+fn terminal_key_bytes(
+    key: &Key,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    let ctrl = modifiers.control_key();
+    let super_key = modifiers.super_key();
+    if ctrl && !super_key {
+        if matches!(key, Key::Named(NamedKey::Space)) {
+            return Some(vec![0]);
+        }
+        if let Key::Character(text) = key {
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && let Some(byte) = control_byte(ch)
+            {
+                return Some(vec![byte]);
+            }
+        }
+    }
+    if !ctrl
+        && !super_key
+        && let Some(text) = key_text(key)
+    {
+        return Some(text.as_bytes().to_vec());
+    }
+    let Key::Named(named) = key else {
+        return None;
+    };
+    let parameter = modifier_parameter(modifiers);
+    let bytes = match named {
+        NamedKey::Enter => vec![b'\r'],
+        NamedKey::Backspace => vec![0x7f],
+        NamedKey::Tab => {
+            if modifiers.shift_key() {
+                if parameter == 2 {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    format!("\x1b[1;{parameter}Z").into_bytes()
+                }
+            } else {
+                vec![b'\t']
+            }
+        }
+        NamedKey::Escape => vec![0x1b],
+        NamedKey::Delete => tilde_sequence(3, parameter),
+        NamedKey::Insert => tilde_sequence(2, parameter),
+        NamedKey::PageUp => tilde_sequence(5, parameter),
+        NamedKey::PageDown => tilde_sequence(6, parameter),
+        NamedKey::ArrowUp => cursor_sequence('A', application_cursor, parameter),
+        NamedKey::ArrowDown => cursor_sequence('B', application_cursor, parameter),
+        NamedKey::ArrowRight => cursor_sequence('C', application_cursor, parameter),
+        NamedKey::ArrowLeft => cursor_sequence('D', application_cursor, parameter),
+        NamedKey::Home => cursor_sequence('H', application_cursor, parameter),
+        NamedKey::End => cursor_sequence('F', application_cursor, parameter),
+        NamedKey::F1 => function_sequence('P', parameter),
+        NamedKey::F2 => function_sequence('Q', parameter),
+        NamedKey::F3 => function_sequence('R', parameter),
+        NamedKey::F4 => function_sequence('S', parameter),
+        NamedKey::F5 => tilde_sequence(15, parameter),
+        NamedKey::F6 => tilde_sequence(17, parameter),
+        NamedKey::F7 => tilde_sequence(18, parameter),
+        NamedKey::F8 => tilde_sequence(19, parameter),
+        NamedKey::F9 => tilde_sequence(20, parameter),
+        NamedKey::F10 => tilde_sequence(21, parameter),
+        NamedKey::F11 => tilde_sequence(23, parameter),
+        NamedKey::F12 => tilde_sequence(24, parameter),
+        NamedKey::F13 => function_sequence('P', 2),
+        NamedKey::F14 => function_sequence('Q', 2),
+        NamedKey::F15 => function_sequence('R', 2),
+        NamedKey::F16 => function_sequence('S', 2),
+        NamedKey::F17 => tilde_sequence(15, 2),
+        NamedKey::F18 => tilde_sequence(17, 2),
+        NamedKey::F19 => tilde_sequence(18, 2),
+        NamedKey::F20 => tilde_sequence(19, 2),
+        NamedKey::F21 => tilde_sequence(20, 2),
+        NamedKey::F22 => tilde_sequence(21, 2),
+        NamedKey::F23 => tilde_sequence(23, 2),
+        NamedKey::F24 => tilde_sequence(24, 2),
+        _ => return None,
+    };
+    Some(bytes)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingId {
     Theme,
@@ -3495,15 +3649,8 @@ impl App {
     }
 
     fn commit_ime_text(&mut self, text: &str) {
-        if self.active_overlay().is_some() {
-            return;
-        }
-        if self.input_locked {
-            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
-            return;
-        }
         if let Some(input) = &mut self.rename_input {
-            append_sanitized_text(input, text, 64);
+            append_sanitized_text(input, text, MAX_TAB_NAME_CHARS);
         } else if let Some(query) = &mut self.search_query {
             append_sanitized_text(query, text, 128);
             self.search_matches.clear();
@@ -3513,6 +3660,14 @@ impl App {
         } else if let Some(query) = &mut self.history_search_query {
             append_sanitized_text(query, text, 128);
             self.refresh_history_matches();
+        } else if self.palette_open {
+            append_sanitized_text(&mut self.palette_query, text, 64);
+            self.palette_selection = 0;
+        } else if self.active_overlay().is_some() || self.banner_visible {
+            return;
+        } else if self.input_locked {
+            self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
+            return;
         } else {
             self.write_input(text.as_bytes());
             return;
@@ -3910,6 +4065,17 @@ impl App {
                     self.search_performed = false;
                 }
             }
+            Key::Named(NamedKey::Space)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(query) = &mut self.search_query {
+                    append_sanitized_text(query, " ", 128);
+                    self.search_matches.clear();
+                    self.search_selection = 0;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                }
+            }
             _ => {}
         }
         self.window.request_redraw();
@@ -3998,6 +4164,14 @@ impl App {
             {
                 if let Some(query) = &mut self.history_search_query {
                     append_sanitized_text(query, text, 128);
+                    self.refresh_history_matches();
+                }
+            }
+            Key::Named(NamedKey::Space)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(query) = &mut self.history_search_query {
+                    append_sanitized_text(query, " ", 128);
                     self.refresh_history_matches();
                 }
             }
@@ -4669,6 +4843,12 @@ impl App {
                 append_sanitized_text(&mut self.palette_query, text, 64);
                 self.palette_selection = 0;
             }
+            Key::Named(NamedKey::Space)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                append_sanitized_text(&mut self.palette_query, " ", 64);
+                self.palette_selection = 0;
+            }
             _ => return true,
         }
         self.window.request_redraw();
@@ -4694,6 +4874,13 @@ impl App {
             {
                 if let Some(input) = &mut self.rename_input {
                     append_sanitized_text(input, text, MAX_TAB_NAME_CHARS);
+                }
+            }
+            Key::Named(NamedKey::Space)
+                if !self.modifiers.control_key() && !self.modifiers.super_key() =>
+            {
+                if let Some(input) = &mut self.rename_input {
+                    append_sanitized_text(input, " ", MAX_TAB_NAME_CHARS);
                 }
             }
             _ => {}
@@ -5080,48 +5267,12 @@ impl App {
             self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
             return;
         }
-        if ctrl
-            && !super_key
-            && let Key::Character(ch) = &event.logical_key
+        let application_cursor = self.active_terminal().parser.screen().application_cursor();
+        if let Some(bytes) =
+            terminal_key_bytes(&event.logical_key, self.modifiers, application_cursor)
         {
-            let mut chars = ch.chars();
-            if let Some(c) = chars.next()
-                && c.is_ascii()
-                && c.is_ascii_alphabetic()
-            {
-                self.write_input(&[(c.to_ascii_lowercase() as u8) - b'a' + 1]);
-                return;
-            }
+            self.write_input(&bytes);
         }
-        if let Key::Named(named) = &event.logical_key
-            && let Some(sequence) = cursor_key_bytes(
-                named,
-                self.active_terminal().parser.screen().application_cursor(),
-            )
-        {
-            self.write_input(sequence);
-            return;
-        }
-        let bytes: &[u8] = match event.logical_key {
-            Key::Named(NamedKey::Enter) => b"\r",
-            Key::Named(NamedKey::Backspace) => b"\x7f",
-            Key::Named(NamedKey::Tab) => b"\t",
-            Key::Named(NamedKey::Escape) => b"\x1b",
-            Key::Named(NamedKey::Delete) => b"\x1b[3~",
-            Key::Named(NamedKey::Insert) => b"\x1b[2~",
-            Key::Named(NamedKey::PageUp) => b"\x1b[5~",
-            Key::Named(NamedKey::PageDown) => b"\x1b[6~",
-            Key::Named(NamedKey::F1) => b"\x1bOP",
-            Key::Named(NamedKey::F2) => b"\x1bOQ",
-            Key::Named(NamedKey::F3) => b"\x1bOR",
-            Key::Named(NamedKey::F4) => b"\x1bOS",
-            Key::Character(ref text) if !ctrl && !super_key => {
-                self.write_input(text.as_bytes());
-                return;
-            }
-            _ => return,
-        };
-        self.write_input(bytes);
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -8219,17 +8370,189 @@ mod security_tests {
         TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
         cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_style_kind,
         effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, fonts,
-        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, load_font,
-        measure_cell, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
+        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, key_text,
+        load_font, measure_cell, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
         rasterize_glyph, sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
         scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
-        should_trim_working_set, top_bar_layout, unique_tab_names, validate_hyperlink_uri,
-        visible_hyperlink_ranges, wrap_text,
+        should_trim_working_set, terminal_key_bytes, top_bar_layout, unique_tab_names,
+        validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
     use winit::dpi::PhysicalSize;
-    use winit::keyboard::NamedKey;
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    #[test]
+    fn alphanumeric_shifted_special_and_unicode_text_reaches_the_pty() {
+        let cases = [
+            "a", "Z", "0", "9", "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "-", "_", "=",
+            "+", "[", "]", "{", "}", "\\", "|", ";", ":", "'", "\"", ",", ".", "/", "<", ">", "?",
+            "~", "`", "é", "ß", "Ω", "中", "😀",
+        ];
+        for text in cases {
+            let key = Key::Character(text.into());
+            assert_eq!(
+                terminal_key_bytes(&key, ModifiersState::empty(), false),
+                Some(text.as_bytes().to_vec()),
+                "text {text:?} should reach the PTY unchanged"
+            );
+            assert_eq!(
+                terminal_key_bytes(&key, ModifiersState::SHIFT, false),
+                Some(text.as_bytes().to_vec()),
+                "shifted text {text:?} should reach the PTY unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn spacebar_works_as_text_and_as_a_control_key() {
+        let space = Key::Named(NamedKey::Space);
+        assert_eq!(key_text(&space), Some(" "));
+        assert_eq!(key_text(&Key::Character(" ".into())), Some(" "));
+        assert_eq!(key_text(&Key::Character("word".into())), Some("word"));
+        assert_eq!(key_text(&Key::Named(NamedKey::Enter)), None);
+        assert_eq!(
+            terminal_key_bytes(&space, ModifiersState::empty(), false),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&space, ModifiersState::SHIFT, false),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&space, ModifiersState::CONTROL, false),
+            Some(vec![0])
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                &space,
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                false
+            ),
+            Some(vec![0])
+        );
+    }
+
+    #[test]
+    fn control_keys_cover_letters_and_special_characters() {
+        for (ch, expected) in [
+            ('@', 0u8),
+            ('[', 0x1b),
+            ('\\', 0x1c),
+            (']', 0x1d),
+            ('^', 0x1e),
+            ('_', 0x1f),
+            ('?', 0x7f),
+        ] {
+            let key = Key::Character(ch.to_string().into());
+            assert_eq!(
+                terminal_key_bytes(&key, ModifiersState::CONTROL, false),
+                Some(vec![expected]),
+                "Ctrl+{ch} should emit 0x{expected:02X}"
+            );
+        }
+        for letter in 'a'..='z' {
+            let expected = (letter as u8) - b'a' + 1;
+            for ch in [letter, letter.to_ascii_uppercase()] {
+                let key = Key::Character(ch.to_string().into());
+                assert_eq!(
+                    terminal_key_bytes(&key, ModifiersState::CONTROL, false),
+                    Some(vec![expected]),
+                    "Ctrl+{ch} should emit 0x{expected:02X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_keys_emit_expected_sequences_in_both_cursor_modes() {
+        let none = ModifiersState::empty();
+        let plain = [
+            (NamedKey::Enter, b"\r".as_slice()),
+            (NamedKey::Backspace, b"\x7f".as_slice()),
+            (NamedKey::Tab, b"\t".as_slice()),
+            (NamedKey::Escape, b"\x1b".as_slice()),
+            (NamedKey::Delete, b"\x1b[3~".as_slice()),
+            (NamedKey::Insert, b"\x1b[2~".as_slice()),
+            (NamedKey::PageUp, b"\x1b[5~".as_slice()),
+            (NamedKey::PageDown, b"\x1b[6~".as_slice()),
+            (NamedKey::ArrowUp, b"\x1b[A".as_slice()),
+            (NamedKey::ArrowDown, b"\x1b[B".as_slice()),
+            (NamedKey::ArrowRight, b"\x1b[C".as_slice()),
+            (NamedKey::ArrowLeft, b"\x1b[D".as_slice()),
+            (NamedKey::Home, b"\x1b[H".as_slice()),
+            (NamedKey::End, b"\x1b[F".as_slice()),
+        ];
+        for (named, expected) in plain {
+            assert_eq!(
+                terminal_key_bytes(&Key::Named(named), none, false),
+                Some(expected.to_vec()),
+                "{named:?} should emit an xterm sequence"
+            );
+        }
+        for (named, expected) in [
+            (NamedKey::ArrowUp, b"\x1bOA".as_slice()),
+            (NamedKey::ArrowDown, b"\x1bOB".as_slice()),
+            (NamedKey::ArrowRight, b"\x1bOC".as_slice()),
+            (NamedKey::ArrowLeft, b"\x1bOD".as_slice()),
+            (NamedKey::Home, b"\x1bOH".as_slice()),
+            (NamedKey::End, b"\x1bOF".as_slice()),
+        ] {
+            assert_eq!(
+                terminal_key_bytes(&Key::Named(named), none, true),
+                Some(expected.to_vec()),
+                "{named:?} should honor application cursor mode"
+            );
+        }
+        assert_eq!(
+            terminal_key_bytes(&Key::Named(NamedKey::Tab), ModifiersState::SHIFT, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+    }
+
+    #[test]
+    fn modified_navigation_and_function_keys_encode_xterm_parameters() {
+        let none = ModifiersState::empty();
+        let shift = ModifiersState::SHIFT;
+        let alt = ModifiersState::ALT;
+        let ctrl = ModifiersState::CONTROL;
+        let cases = [
+            (NamedKey::ArrowUp, shift, "\x1b[1;2A"),
+            (NamedKey::ArrowRight, alt, "\x1b[1;3C"),
+            (NamedKey::ArrowDown, ctrl, "\x1b[1;5B"),
+            (NamedKey::ArrowLeft, ctrl | shift, "\x1b[1;6D"),
+            (NamedKey::Home, ctrl, "\x1b[1;5H"),
+            (NamedKey::End, ctrl | alt, "\x1b[1;7F"),
+            (NamedKey::PageUp, ctrl, "\x1b[5;5~"),
+            (NamedKey::PageDown, shift, "\x1b[6;2~"),
+            (NamedKey::Delete, shift, "\x1b[3;2~"),
+            (NamedKey::Insert, alt, "\x1b[2;3~"),
+            (NamedKey::F1, none, "\x1bOP"),
+            (NamedKey::F2, none, "\x1bOQ"),
+            (NamedKey::F3, none, "\x1bOR"),
+            (NamedKey::F4, none, "\x1bOS"),
+            (NamedKey::F5, none, "\x1b[15~"),
+            (NamedKey::F6, none, "\x1b[17~"),
+            (NamedKey::F7, none, "\x1b[18~"),
+            (NamedKey::F8, none, "\x1b[19~"),
+            (NamedKey::F9, none, "\x1b[20~"),
+            (NamedKey::F10, none, "\x1b[21~"),
+            (NamedKey::F11, none, "\x1b[23~"),
+            (NamedKey::F12, none, "\x1b[24~"),
+            (NamedKey::F1, shift, "\x1b[1;2P"),
+            (NamedKey::F5, ctrl, "\x1b[15;5~"),
+            (NamedKey::F13, none, "\x1b[1;2P"),
+            (NamedKey::F17, none, "\x1b[15;2~"),
+            (NamedKey::F24, none, "\x1b[24;2~"),
+        ];
+        for (named, modifiers, expected) in cases {
+            assert_eq!(
+                terminal_key_bytes(&Key::Named(named), modifiers, false),
+                Some(expected.as_bytes().to_vec()),
+                "{named:?} with {modifiers:?}"
+            );
+        }
+    }
 
     #[test]
     fn cell_height_reserves_positive_descent_below_the_baseline() {

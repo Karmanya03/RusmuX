@@ -56,6 +56,17 @@ A font-rendering and stress-test pass over 2.5.0 found and fixed these issues:
 
 The 2026-12-24 stress run covered the release binary with WGPU and software rendering, Unicode and fallback glyph sweeps at font sizes 10 to 32, color and cursor sequences, malformed and random bytes, Kitty graphics payloads, alternate screen, scrollback, search, settings, palette, tab and split management, rename, input lock, mouse selection and copy, window maximize, and font cycling. No crash was observed after the fixes above.
 
+## 2.5.1 keyboard input review (2026-12-24)
+
+A keyboard-input review of 2.5.0 found that the spacebar and several key classes were dropped or encoded incorrectly:
+
+- Winit reports `NamedKey::Space` on all platforms, while text entry only accepted `Key::Character`. Spacebar text now works in the terminal and in search, history search, the quick-action palette, and tab rename.
+- Control keys now cover the full ASCII control range (`Ctrl+@`, `Ctrl+[`, `Ctrl+\\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`, `Ctrl+?`, and `Ctrl+Space` in addition to `Ctrl+letters`).
+- Navigation and function keys now emit standard xterm sequences with modifier parameters, application cursor mode for arrows/Home/End, BackTab for `Shift+Tab`, and F5-F24 sequences that were previously missing.
+- IME commit text is now routed to active text fields instead of being discarded while an overlay is open; terminal IME commits still respect input lock.
+
+The keyboard encoding path is pure and covered by unit tests; release packages remain unsigned.
+
 ## Audit snapshot
 
 The audit on 2026-12-22 ran `cargo audit` against the RusmuX 2.2.0 development lockfile (394 resolved crate dependencies). It found **no known vulnerable advisories** and four informational unmaintained-dependency warnings. None has a fixed version listed by RustSec:
