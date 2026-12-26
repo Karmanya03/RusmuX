@@ -7438,7 +7438,7 @@ fn draw_banner(
         for (index, line) in session.art.iter().take(available_rows).enumerate() {
             let color = if index + 1 >= session.art.len() {
                 BANNER_GREEN
-            } else if session.art_style % 2 == 0 {
+            } else if session.art_style.is_multiple_of(2) {
                 art_primary
             } else {
                 art_secondary
