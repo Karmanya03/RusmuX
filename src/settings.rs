@@ -101,10 +101,12 @@ pub struct Settings {
     pub window_width: u32,
     pub window_height: u32,
     pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
     pub show_scrollbar: bool,
     pub copy_on_select: bool,
     pub startup_banner: bool,
     pub bell_enabled: bool,
+    pub allow_osc52: bool,
     pub restore_session: bool,
     pub restore_scrollback: bool,
 }
@@ -127,10 +129,12 @@ impl Default for Settings {
             window_width: 1024,
             window_height: 700,
             cursor_shape: CursorShape::Block,
+            cursor_blink: true,
             show_scrollbar: true,
             copy_on_select: false,
             startup_banner: true,
             bell_enabled: true,
+            allow_osc52: false,
             restore_session: true,
             restore_scrollback: false,
         }
@@ -337,6 +341,8 @@ mod tests {
             restore_session: false,
             restore_scrollback: true,
             cursor_shape: CursorShape::Bar,
+            cursor_blink: false,
+            allow_osc52: true,
             ..Settings::default()
         };
         let custom = "#010203".to_owned();
@@ -357,6 +363,8 @@ mod tests {
         assert!(!loaded.restore_session);
         assert!(loaded.restore_scrollback);
         assert_eq!(loaded.cursor_shape, CursorShape::Bar);
+        assert!(!loaded.cursor_blink);
+        assert!(loaded.allow_osc52);
         assert_eq!(loaded.background, custom);
         std::fs::remove_file(path).unwrap();
     }
@@ -377,6 +385,8 @@ mod tests {
         assert!(loaded.window_decorations);
         assert!(loaded.remember_window_size);
         assert_eq!(loaded.cursor_shape, CursorShape::Block);
+        assert!(loaded.cursor_blink);
+        assert!(!loaded.allow_osc52);
         assert!(loaded.show_scrollbar);
         assert!(!loaded.copy_on_select);
         assert!(loaded.startup_banner);

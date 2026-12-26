@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
 use clap::Parser as ClapParser;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
     fs::File,
+    hash::{BuildHasherDefault, Hasher},
     io::{Read, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
@@ -71,6 +76,39 @@ const MAX_COMMAND_BLOCKS: usize = 512;
 const MAX_COMMAND_CHARS: usize = 256;
 const PTY_READ_BYTES: usize = 16 * 1024;
 const PTY_QUEUE_CHUNKS: usize = 64;
+const GLYPH_CACHE_LIMIT: usize = 8192;
+const SHAPE_CACHE_LIMIT: usize = 1024;
+const MAX_SHAPE_COLUMNS: u16 = 32;
+const MIN_OUTPUT_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const MAX_OSC52_ENCODED_BYTES: usize = 512 * 1024;
+const MAX_OSC52_TEXT_BYTES: usize = 256 * 1024;
+
+/// Small deterministic FNV-1a hasher for the per-cell glyph and shaping caches.
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+type GlyphCache = HashMap<GlyphKey, CachedGlyph, BuildHasherDefault<FnvHasher>>;
+type ShapeCache = HashMap<String, Option<Vec<ShapedGlyph>>, BuildHasherDefault<FnvHasher>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -761,7 +799,7 @@ struct CachedGlyph {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GlyphKey {
-    Char(char, bool, u32),
+    Char(char, bool, bool, u32),
     Shaped {
         font_index: usize,
         glyph_id: u16,
@@ -794,6 +832,7 @@ struct Terminal {
     history_path: PathBuf,
     history_enabled: Arc<AtomicBool>,
     session_history: Arc<Mutex<history::SessionHistory>>,
+    osc52: Arc<Mutex<Option<String>>>,
 }
 
 struct TerminalTab {
@@ -829,8 +868,16 @@ struct App {
     active_font_name: String,
     scale_context: ScaleContext,
     shape_context: ShapeContext,
-    glyph_cache: HashMap<GlyphKey, CachedGlyph>,
+    glyph_cache: GlyphCache,
+    shape_cache: ShapeCache,
     metric: CellMetric,
+    chrome_metric: CellMetric,
+    chrome_font_size: f32,
+    ui_metric: CellMetric,
+    ui_font_size: f32,
+    banner_metric: CellMetric,
+    banner_font_size: f32,
+    primary_ascii: [u16; 128],
     modifiers: ModifiersState,
     selection_start: Option<(u16, u16)>,
     selection_end: Option<(u16, u16)>,
@@ -868,6 +915,11 @@ struct App {
     render_profile_enabled: bool,
     render_profile_frames: u64,
     render_profile_samples: VecDeque<(Duration, Duration)>,
+    window_focused: bool,
+    last_input_at: Option<Instant>,
+    cursor_blink_visible: bool,
+    output_redraw_due: bool,
+    last_draw_at: Option<Instant>,
     resource_panel_open: bool,
     command_blocks_open: bool,
     resource_selection: usize,
@@ -900,6 +952,7 @@ struct TerminalCallbacks {
     history_path: Option<PathBuf>,
     history_enabled: Arc<AtomicBool>,
     session_history: Arc<Mutex<history::SessionHistory>>,
+    osc52: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -974,6 +1027,7 @@ impl Default for TerminalCallbacks {
             history_path: None,
             history_enabled: Arc::new(AtomicBool::new(false)),
             session_history: Arc::new(Mutex::new(history::SessionHistory::default())),
+            osc52: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -992,7 +1046,23 @@ impl vt100::Callbacks for TerminalCallbacks {
         *self.title.lock().unwrap_or_else(|e| e.into_inner()) = sanitize_window_title(&decoded);
     }
 
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        let params: [&[u8]; 3] = [b"52", ty, data];
+        if let Some(text) = decode_osc52(&params) {
+            *self.osc52.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        }
+    }
+
+    // Clipboard reads from terminal output are never answered on purpose.
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8]) {}
+
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.first().copied() == Some(b"52") {
+            if let Some(text) = decode_osc52(params) {
+                *self.osc52.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+            }
+            return;
+        }
         if params.first().copied() == Some(b"7") {
             if let Some(path) = params.get(1).and_then(|value| parse_osc7_path(value)) {
                 *self.directory.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
@@ -1287,6 +1357,48 @@ fn validate_hyperlink_uri(bytes: &[u8]) -> Option<String> {
     Some(uri.to_owned())
 }
 
+/// Decode an OSC 52 clipboard write. Only the clipboard/primary selections are
+/// accepted, the payload and result are bounded, and terminal controls and bidi
+/// overrides are removed before the text can reach the system clipboard.
+fn decode_osc52(params: &[&[u8]]) -> Option<String> {
+    let selection = params.get(1).copied().unwrap_or(b"");
+    if !matches!(selection, b"" | b"c" | b"p" | b"s0") {
+        return None;
+    }
+    let payload = params.get(2)?;
+    if payload.is_empty() || payload == b"?" || payload.len() > MAX_OSC52_ENCODED_BYTES {
+        return None;
+    }
+    let encoded: Vec<u8> = payload
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if encoded.is_empty() || encoded.len() > MAX_OSC52_ENCODED_BYTES {
+        return None;
+    }
+    let decoded = BASE64_STANDARD
+        .decode(&encoded)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(&encoded))
+        .ok()?;
+    if decoded.is_empty() || decoded.len() > MAX_OSC52_TEXT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&decoded);
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        let blocked_format = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if ch == '\n' || ch == '\t' || (!ch.is_control() && !blocked_format) {
+            output.push(ch);
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+
 fn parse_osc7_path(bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty() || bytes.len() > 8192 {
         return None;
@@ -1541,6 +1653,30 @@ fn sanitize_paste_text(text: &str) -> String {
                 )
         })
         .collect()
+}
+
+/// Decide whether a blinking cursor is in its visible phase. Input resets the
+/// phase so the cursor stays solid while the user is typing.
+fn cursor_should_show(
+    blink: bool,
+    focused: bool,
+    now: Duration,
+    last_input: Option<Duration>,
+) -> bool {
+    if !blink || !focused {
+        return true;
+    }
+    let origin = last_input
+        .filter(|elapsed| *elapsed <= now)
+        .unwrap_or(Duration::ZERO);
+    let phase = now.saturating_sub(origin).as_millis() / CURSOR_BLINK_INTERVAL.as_millis();
+    phase.is_multiple_of(2)
+}
+
+/// Output-driven redraws are paced to avoid redundant frames during floods;
+/// the first frame and all input-driven redraws still go out immediately.
+fn output_frame_due(elapsed_since_last_draw: Option<Duration>) -> bool {
+    elapsed_since_last_draw.is_none_or(|elapsed| elapsed >= MIN_OUTPUT_FRAME_INTERVAL)
 }
 
 fn cursor_style_kind(
@@ -1804,6 +1940,7 @@ enum SettingId {
     Accent,
     WindowPadding,
     CursorShape,
+    CursorBlink,
     ShowScrollbar,
     WindowDecorations,
     RememberWindowSize,
@@ -1814,6 +1951,7 @@ enum SettingId {
     RestoreScrollback,
     HighContrast,
     LocalHistory,
+    Osc52Clipboard,
     EfficiencyMode,
     TrimWorkingSets,
 }
@@ -1826,6 +1964,7 @@ impl SettingId {
             | Self::FontSize
             | Self::WindowPadding
             | Self::CursorShape
+            | Self::CursorBlink
             | Self::ShowScrollbar
             | Self::Background
             | Self::Foreground
@@ -1835,7 +1974,8 @@ impl SettingId {
             | Self::Bell
             | Self::StartupBanner
             | Self::HighContrast
-            | Self::LocalHistory => "Terminal",
+            | Self::LocalHistory
+            | Self::Osc52Clipboard => "Terminal",
             Self::RestoreSession | Self::RestoreScrollback => "Session",
             Self::EfficiencyMode | Self::TrimWorkingSets => "Performance",
         }
@@ -1974,7 +2114,15 @@ fn main() -> Result<()> {
     };
     let available_fonts = fonts::discover_fonts();
     let (font, active_font_name) = load_font(&settings.font_family, &available_fonts)?;
-    let metric = measure_cell(&font, f32::from(settings.font_size));
+    let font_size = f32::from(settings.font_size);
+    let metric = measure_cell(&font, font_size);
+    let chrome_font_size = chrome_font_size(settings.font_size);
+    let chrome_metric = measure_cell(&font, chrome_font_size);
+    let ui_font_size = font_size.clamp(11.0, 15.0);
+    let ui_metric = measure_cell(&font, ui_font_size);
+    let banner_font_size = font_size.clamp(11.0, 16.0);
+    let banner_metric = measure_cell(&font, banner_font_size);
+    let primary_ascii = ascii_charmap(&font[0]);
     let size = window.inner_size();
     let padding = u32::from(settings.window_padding);
     let (cols, rows) = grid_size(size, metric, padding, settings.show_scrollbar);
@@ -2118,8 +2266,16 @@ fn main() -> Result<()> {
         active_font_name,
         scale_context: ScaleContext::new(),
         shape_context: ShapeContext::new(),
-        glyph_cache: HashMap::new(),
+        glyph_cache: GlyphCache::default(),
+        shape_cache: ShapeCache::default(),
         metric,
+        chrome_metric,
+        chrome_font_size,
+        ui_metric,
+        ui_font_size,
+        banner_metric,
+        banner_font_size,
+        primary_ascii,
         modifiers: ModifiersState::empty(),
         selection_start: None,
         selection_end: None,
@@ -2158,6 +2314,11 @@ fn main() -> Result<()> {
             .is_ok_and(|value| value == "1"),
         render_profile_frames: 0,
         render_profile_samples: VecDeque::with_capacity(120),
+        window_focused: true,
+        last_input_at: None,
+        cursor_blink_visible: true,
+        output_redraw_due: false,
+        last_draw_at: None,
         resource_panel_open: false,
         command_blocks_open: false,
         resource_selection: 0,
@@ -2216,6 +2377,15 @@ fn main() -> Result<()> {
             && until > Instant::now()
         {
             deadline = Some(deadline.map_or(until, |current| current.min(until)));
+        }
+        if app.output_redraw_due {
+            let due_at = app
+                .last_draw_at
+                .map_or_else(Instant::now, |last| last + MIN_OUTPUT_FRAME_INTERVAL);
+            deadline = Some(deadline.map_or(due_at, |current| current.min(due_at)));
+        }
+        if let Some(blink) = app.next_cursor_blink_deadline() {
+            deadline = Some(deadline.map_or(blink, |current| current.min(blink)));
         }
         if let Some(deadline) = deadline {
             target.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -2285,8 +2455,42 @@ fn main() -> Result<()> {
                 if active_changed {
                     app.update_window_title();
                 }
+                let mut osc52_writes = Vec::new();
+                for tab in &app.tabs {
+                    let terminals = std::iter::once(&tab.terminal)
+                        .chain(tab.right.as_ref().map(|pane| &pane.terminal));
+                    for terminal in terminals {
+                        let pending = terminal
+                            .osc52
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(text) = pending {
+                            osc52_writes.push(text);
+                        }
+                    }
+                }
+                if let Some(text) = osc52_writes.pop() {
+                    if app.settings.allow_osc52 {
+                        let copied = app
+                            .clipboard
+                            .as_mut()
+                            .is_some_and(|clipboard| clipboard.set_text(text).is_ok());
+                        if copied {
+                            app.set_notice("OSC 52: clipboard updated by terminal");
+                        } else {
+                            app.set_notice("OSC 52: clipboard unavailable");
+                        }
+                    } else {
+                        app.set_notice("OSC 52 write blocked - enable in Preferences");
+                    }
+                }
                 if any_changed && !app.active_terminal().modes.synchronized_updates() {
-                    app.window.request_redraw();
+                    if output_frame_due(app.last_draw_at.map(|last| last.elapsed())) {
+                        app.window.request_redraw();
+                    } else {
+                        app.output_redraw_due = true;
+                    }
                 }
             }
             Event::WindowEvent { window_id, event } if window_id == app.window.id() => {
@@ -2666,7 +2870,9 @@ fn main() -> Result<()> {
                     WindowEvent::Focused(focused) => {
                         app.modifiers = ModifiersState::empty();
                         app.mouse_down = None;
+                        app.window_focused = focused;
                         app.send_focus_event(focused);
+                        app.window.request_redraw();
                     }
                     _ => {}
                 }
@@ -2693,6 +2899,17 @@ fn main() -> Result<()> {
                         .resource_sampled_at
                         .is_some_and(|sampled| sampled.elapsed() >= Duration::from_secs(1))
                 {
+                    app.window.request_redraw();
+                }
+                if app.output_redraw_due
+                    && output_frame_due(app.last_draw_at.map(|last| last.elapsed()))
+                {
+                    app.output_redraw_due = false;
+                    app.window.request_redraw();
+                }
+                let cursor_visible = app.cursor_visible();
+                if cursor_visible != app.cursor_blink_visible {
+                    app.cursor_blink_visible = cursor_visible;
                     app.window.request_redraw();
                 }
             }
@@ -2796,6 +3013,7 @@ fn spawn_shell(
     let bell = callbacks.bell.clone();
     let command_blocks = callbacks.command_blocks.clone();
     let directory = callbacks.directory.clone();
+    let osc52 = callbacks.osc52.clone();
     let parser = vt100::Parser::new_with_callbacks(
         NonZeroU16::new(rows).context("zero terminal rows")?,
         NonZeroU16::new(cols).context("zero terminal columns")?,
@@ -2827,6 +3045,7 @@ fn spawn_shell(
             history_path: history_capture.path,
             history_enabled: history_capture.enabled,
             session_history: history_capture.entries,
+            osc52,
         },
         output_rx,
     ))
@@ -2946,6 +3165,7 @@ fn drain_pane_output(
                             history_path: Some(terminal.history_path.clone()),
                             history_enabled: terminal.history_enabled.clone(),
                             session_history: terminal.session_history.clone(),
+                            osc52: terminal.osc52.clone(),
                         },
                     );
                     terminal.graphics = graphics::KittyGraphics::default();
@@ -3178,9 +3398,47 @@ impl App {
     }
 
     fn top_bar(&self, width: u32) -> TopBarLayout {
-        let font_size = chrome_font_size(self.settings.font_size);
-        let metric = measure_cell(&self.font, font_size);
-        top_bar_layout(width, metric, font_size)
+        top_bar_layout(width, self.chrome_metric, self.chrome_font_size)
+    }
+
+    fn refresh_font_metrics(&mut self) {
+        let font_size = f32::from(self.settings.font_size);
+        self.metric = measure_cell(&self.font, font_size);
+        self.chrome_font_size = chrome_font_size(self.settings.font_size);
+        self.chrome_metric = measure_cell(&self.font, self.chrome_font_size);
+        self.ui_font_size = font_size.clamp(11.0, 15.0);
+        self.ui_metric = measure_cell(&self.font, self.ui_font_size);
+        self.banner_font_size = font_size.clamp(11.0, 16.0);
+        self.banner_metric = measure_cell(&self.font, self.banner_font_size);
+        self.primary_ascii = ascii_charmap(&self.font[0]);
+        self.glyph_cache.clear();
+        self.shape_cache.clear();
+    }
+
+    fn cursor_visible(&self) -> bool {
+        cursor_should_show(
+            self.settings.cursor_blink,
+            self.window_focused,
+            self.started_at.elapsed(),
+            self.last_input_at
+                .map(|at| at.saturating_duration_since(self.started_at)),
+        )
+    }
+
+    fn next_cursor_blink_deadline(&self) -> Option<Instant> {
+        if !self.settings.cursor_blink || !self.window_focused {
+            return None;
+        }
+        let origin = self
+            .last_input_at
+            .filter(|at| *at >= self.started_at)
+            .unwrap_or(self.started_at);
+        let elapsed = Instant::now().saturating_duration_since(origin);
+        let steps = elapsed.as_nanos() / CURSOR_BLINK_INTERVAL.as_nanos() + 1;
+        u32::try_from(steps)
+            .ok()
+            .and_then(|steps| CURSOR_BLINK_INTERVAL.checked_mul(steps))
+            .map(|offset| origin + offset)
     }
 
     fn active_overlay(&self) -> Option<OverlayKind> {
@@ -3238,8 +3496,7 @@ impl App {
             return;
         }
         self.settings.font_size = size;
-        self.metric = measure_cell(&self.font, f32::from(size));
-        self.glyph_cache.clear();
+        self.refresh_font_metrics();
         let window_size = self.window.inner_size();
         self.resize(window_size);
         self.save_settings();
@@ -3250,8 +3507,7 @@ impl App {
         let (font, active_font_name) = load_font(family, &self.available_fonts)?;
         self.font = font;
         self.active_font_name = active_font_name;
-        self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
-        self.glyph_cache.clear();
+        self.refresh_font_metrics();
         let window_size = self.window.inner_size();
         self.resize(window_size);
         Ok(())
@@ -4326,6 +4582,11 @@ impl App {
                 format!("< {} >", self.settings.cursor_shape.label()),
             ),
             (
+                SettingId::CursorBlink,
+                "Cursor blink",
+                on_off(self.settings.cursor_blink),
+            ),
+            (
                 SettingId::ShowScrollbar,
                 "Scrollbar",
                 format!(
@@ -4405,6 +4666,11 @@ impl App {
                 SettingId::LocalHistory,
                 "Local history",
                 on_off(self.settings.local_history_enabled),
+            ),
+            (
+                SettingId::Osc52Clipboard,
+                "OSC 52 clipboard",
+                on_off(self.settings.allow_osc52),
             ),
             (
                 SettingId::RestoreSession,
@@ -4487,8 +4753,7 @@ impl App {
                     .font_size
                     .saturating_add_signed(direction)
                     .clamp(10, 32);
-                self.metric = measure_cell(&self.font, f32::from(self.settings.font_size));
-                self.glyph_cache.clear();
+                self.refresh_font_metrics();
                 let size = self.window.inner_size();
                 self.resize(size);
             }
@@ -4532,6 +4797,9 @@ impl App {
             SettingId::CursorShape => {
                 self.settings.cursor_shape = self.settings.cursor_shape.shifted(direction);
             }
+            SettingId::CursorBlink => {
+                self.settings.cursor_blink = !self.settings.cursor_blink;
+            }
             SettingId::ShowScrollbar => {
                 self.settings.show_scrollbar = !self.settings.show_scrollbar;
             }
@@ -4560,6 +4828,9 @@ impl App {
                 self.settings.local_history_enabled = !self.settings.local_history_enabled;
                 self.history_enabled
                     .store(self.settings.local_history_enabled, Ordering::Relaxed);
+            }
+            SettingId::Osc52Clipboard => {
+                self.settings.allow_osc52 = !self.settings.allow_osc52;
             }
             SettingId::Bell => {
                 self.settings.bell_enabled = !self.settings.bell_enabled;
@@ -4921,6 +5192,8 @@ impl App {
         let terminal = self.active_terminal_mut();
         terminal.scroll = 0;
         terminal.parser.screen_mut().set_scrollback(0);
+        self.last_input_at = Some(Instant::now());
+        self.cursor_blink_visible = true;
     }
 
     fn send_paste(&mut self, text: &str) {
@@ -5364,10 +5637,12 @@ impl App {
         let banner_visible = self.banner_visible && overlay.is_none();
         let tab_names = self.tab_display_names();
         let bar = self.top_bar(size.width);
-        let ui_font_size = f32::from(self.settings.font_size).clamp(11.0, 15.0);
-        let ui_metric = measure_cell(&self.font, ui_font_size);
-        let banner_font_size = f32::from(self.settings.font_size).clamp(11.0, 16.0);
-        let banner_metric = measure_cell(&self.font, banner_font_size);
+        let ui_font_size = self.ui_font_size;
+        let ui_metric = self.ui_metric;
+        let banner_font_size = self.banner_font_size;
+        let banner_metric = self.banner_metric;
+        let primary_ascii = self.primary_ascii;
+        let show_cursor = self.cursor_visible();
         let notice_text = self.active_notice().map(str::to_owned);
         let renderer_label = self.renderer.status_label();
         let pixel_count = (size.width as usize)
@@ -5387,7 +5662,13 @@ impl App {
             .min(bar.capacity);
         self.framebuffer.resize(pixel_count, 0);
         let buffer = &mut self.framebuffer;
-        let (background, foreground, accent) = self.settings.colors();
+        let high_contrast =
+            effective_high_contrast(self.settings.high_contrast, self.system_high_contrast);
+        let (background, foreground, accent) = if high_contrast {
+            (0x0000_0000, 0x00FF_FFFF, 0x00FF_FF00)
+        } else {
+            self.settings.colors()
+        };
         buffer.fill(background);
         {
             let _top_clip = ClipGuard::new(Rect::new(0, 0, size.width, TAB_BAR_HEIGHT));
@@ -5636,7 +5917,7 @@ impl App {
             foreground,
             background,
             accent,
-            effective_high_contrast(self.settings.high_contrast, self.system_high_contrast),
+            high_contrast,
             if self.active_right_pane {
                 None
             } else {
@@ -5650,6 +5931,9 @@ impl App {
             f32::from(self.settings.font_size),
             padding,
             cursor_shape,
+            &mut self.shape_cache,
+            &primary_ascii,
+            show_cursor,
         );
         if show_scrollbar {
             draw_scrollbar(
@@ -5689,7 +5973,7 @@ impl App {
                 foreground,
                 background,
                 accent,
-                effective_high_contrast(self.settings.high_contrast, self.system_high_contrast),
+                high_contrast,
                 if self.active_right_pane {
                     self.selection_start.zip(self.selection_end)
                 } else {
@@ -5703,6 +5987,9 @@ impl App {
                 f32::from(self.settings.font_size),
                 padding,
                 cursor_shape,
+                &mut self.shape_cache,
+                &primary_ascii,
+                show_cursor,
             );
             if show_scrollbar {
                 draw_scrollbar(
@@ -5717,10 +6004,7 @@ impl App {
             }
         }
         if self.bell_until.is_some_and(|until| Instant::now() < until) {
-            let bell_color = if effective_high_contrast(
-                self.settings.high_contrast,
-                self.system_high_contrast,
-            ) {
+            let bell_color = if high_contrast {
                 0x00FF_FF00
             } else {
                 0x00FF_D166
@@ -6795,6 +7079,9 @@ impl App {
         }
         let composition_time = frame_started.elapsed();
         self.renderer.present(buffer, size.width, size.height)?;
+        self.last_draw_at = Some(Instant::now());
+        self.output_redraw_due = false;
+        self.cursor_blink_visible = show_cursor;
         if self.render_profile_enabled {
             self.render_profile_frames += 1;
             self.render_profile_samples
@@ -6887,7 +7174,7 @@ struct BannerDetails<'a> {
 fn draw_banner(
     font: &[FontFace],
     scale_context: &mut ScaleContext,
-    glyph_cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    glyph_cache: &mut GlyphCache,
     buffer: &mut [u32],
     size: PhysicalSize<u32>,
     session: &banner::SessionBanner,
@@ -6923,7 +7210,7 @@ fn draw_banner(
         .map(|line| line.chars().count())
         .max()
         .unwrap_or(0)
-        .min(44) as u32;
+        .min(56) as u32;
     let art_w = art_cols.saturating_mul(metric.width);
     let side_by_side = panel_w >= 700 && art_w.saturating_add(330) <= inner_w;
     let info_w = if side_by_side {
@@ -7071,7 +7358,7 @@ fn draw_banner(
     );
     let draw_line = |buffer: &mut [u32],
                      scale_context: &mut ScaleContext,
-                     glyph_cache: &mut HashMap<GlyphKey, CachedGlyph>,
+                     glyph_cache: &mut GlyphCache,
                      x: u32,
                      y: u32,
                      text: &str,
@@ -7150,8 +7437,8 @@ fn draw_banner(
         };
         for (index, line) in session.art.iter().take(available_rows).enumerate() {
             let color = if index + 1 >= session.art.len() {
-                BANNER_MUTED
-            } else if index % 2 == 0 {
+                BANNER_GREEN
+            } else if session.art_style % 2 == 0 {
                 art_primary
             } else {
                 art_secondary
@@ -7205,7 +7492,7 @@ fn draw_banner(
         BANNER_BORDER,
     );
     let footer = format!(
-        "> press any key to start session  //  {} art generated locally for this launch",
+        "> press any key to start session  //  {} logo art",
         session.art_name
     );
     draw_line(
@@ -7226,7 +7513,7 @@ fn draw_terminal_pane(
     font: &[FontFace],
     scale_context: &mut ScaleContext,
     shape_context: &mut ShapeContext,
-    glyph_cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    glyph_cache: &mut GlyphCache,
     terminal: &Terminal,
     images: &[graphics::ImagePlacement],
     pane_origin_x: u32,
@@ -7241,6 +7528,9 @@ fn draw_terminal_pane(
     font_size: f32,
     padding: u32,
     default_cursor: settings::CursorShape,
+    shape_cache: &mut ShapeCache,
+    primary_ascii: &[u16; 128],
+    show_cursor: bool,
 ) {
     let _pane_clip = ClipGuard::new(Rect::new(
         pane_origin_x,
@@ -7280,6 +7570,9 @@ fn draw_terminal_pane(
             };
             if cell.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.dim() {
+                fg = dim_color(fg, bg);
             }
             let is_link = link_ranges[usize::from(row)]
                 .iter()
@@ -7331,30 +7624,42 @@ fn draw_terminal_pane(
             }
             let (fg, bg, is_link, underline) = style_for(cell, col);
             let cell_span = if cell.is_wide() { 2 } else { 1 };
-            fill_rect(
-                buffer,
-                size.width,
-                size.height,
-                x,
-                y,
-                metric.width.saturating_mul(cell_span),
-                metric.height,
-                bg,
-            );
+            if bg != background {
+                fill_rect(
+                    buffer,
+                    size.width,
+                    size.height,
+                    x,
+                    y,
+                    metric.width.saturating_mul(cell_span),
+                    metric.height,
+                    bg,
+                );
+            }
+            let contents = cell.contents();
+            let is_blank = contents.is_empty() || contents == " ";
+            if is_blank && !underline && !is_link {
+                col += 1;
+                continue;
+            }
             let bold = cell.bold();
+            let italic = cell.italic();
             let mut shaped = false;
             if let Some(first) = single_printable_char(cell)
-                && font[0].as_ref().charmap().map(first) != 0
+                && primary_ascii[usize::from(first as u8)] != 0
             {
                 let mut run = String::new();
                 run.push(first);
                 let mut next = col + 1;
                 let mut run_cols = 1u16;
-                while next < terminal.cols && run_cols < 32 {
+                while next < terminal.cols && run_cols < MAX_SHAPE_COLUMNS {
                     let Some(next_cell) = screen.cell(row, next) else {
                         break;
                     };
-                    if next_cell.is_wide_continuation() || next_cell.bold() != bold {
+                    if next_cell.is_wide_continuation()
+                        || next_cell.bold() != bold
+                        || next_cell.italic()
+                    {
                         break;
                     }
                     let (next_fg, next_bg, _, _) = style_for(next_cell, next);
@@ -7364,57 +7669,66 @@ fn draw_terminal_pane(
                     let Some(ch) = single_printable_char(next_cell) else {
                         break;
                     };
-                    if font[0].as_ref().charmap().map(ch) == 0 {
+                    if primary_ascii[usize::from(ch as u8)] == 0 {
                         break;
                     }
                     run.push(ch);
                     next += 1;
                     run_cols += 1;
                 }
-                if run_cols >= 2
-                    && let Some(glyphs) = shape_text(&font[0], shape_context, &run, font_size)
-                {
-                    let run_width = u32::from(run_cols) * metric.width;
-                    draw_shaped_run(
-                        font,
-                        scale_context,
-                        glyph_cache,
-                        buffer,
-                        size.width,
-                        size.height,
-                        x,
-                        y,
-                        &glyphs,
-                        run_width,
-                        metric,
-                        fg,
-                        bold,
-                        font_size,
-                    );
-                    for run_col in col..next {
-                        if let Some(run_cell) = screen.cell(row, run_col) {
-                            let (run_fg, _, run_link, run_underline) = style_for(run_cell, run_col);
-                            if run_underline || run_link {
-                                fill_rect(
-                                    buffer,
-                                    size.width,
-                                    size.height,
-                                    pane_origin_x + padding + u32::from(run_col) * metric.width,
-                                    y + metric.baseline + 1,
-                                    metric.width,
-                                    1,
-                                    run_fg,
-                                );
+                if run_cols >= 2 && !italic {
+                    let glyphs = if let Some(cached) = shape_cache.get(&run) {
+                        cached.as_deref()
+                    } else {
+                        let shaped = shape_text(&font[0], shape_context, &run, font_size);
+                        if shape_cache.len() >= SHAPE_CACHE_LIMIT {
+                            shape_cache.clear();
+                        }
+                        shape_cache.entry(run).or_insert(shaped).as_deref()
+                    };
+                    if let Some(glyphs) = glyphs {
+                        let run_width = u32::from(run_cols) * metric.width;
+                        draw_shaped_run(
+                            font,
+                            scale_context,
+                            glyph_cache,
+                            buffer,
+                            size.width,
+                            size.height,
+                            x,
+                            y,
+                            glyphs,
+                            run_width,
+                            metric,
+                            fg,
+                            bold,
+                            font_size,
+                        );
+                        for run_col in col..next {
+                            if let Some(run_cell) = screen.cell(row, run_col) {
+                                let (run_fg, _, run_link, run_underline) =
+                                    style_for(run_cell, run_col);
+                                if run_underline || run_link {
+                                    fill_rect(
+                                        buffer,
+                                        size.width,
+                                        size.height,
+                                        pane_origin_x + padding + u32::from(run_col) * metric.width,
+                                        y + metric.baseline + 1,
+                                        metric.width,
+                                        1,
+                                        run_fg,
+                                    );
+                                }
                             }
                         }
+                        col = next;
+                        shaped = true;
                     }
-                    col = next;
-                    shaped = true;
                 }
             }
             if !shaped {
-                for ch in cell
-                    .contents()
+                for ch in contents
                     .chars()
                     .filter(|ch| !ch.is_control() && !is_invisible_format_char(*ch))
                 {
@@ -7431,6 +7745,7 @@ fn draw_terminal_pane(
                         metric,
                         fg,
                         bold,
+                        italic,
                         font_size,
                     );
                 }
@@ -7495,7 +7810,7 @@ fn draw_terminal_pane(
         }
     }
     let (cursor_row, cursor_col) = screen.cursor_position();
-    if !screen.hide_cursor() && terminal.scroll == 0 {
+    if !screen.hide_cursor() && terminal.scroll == 0 && show_cursor {
         let x = pane_origin_x + padding + u32::from(cursor_col) * metric.width;
         let y = padding + TAB_BAR_HEIGHT + u32::from(cursor_row) * metric.height;
         match cursor_style_kind(screen.cursor_style(), default_cursor) {
@@ -7529,6 +7844,7 @@ fn draw_terminal_pane(
                             metric,
                             background,
                             cell.bold(),
+                            cell.italic(),
                             font_size,
                         );
                     }
@@ -7615,7 +7931,7 @@ fn shape_text(
 fn draw_shaped_run(
     fonts: &[FontFace],
     scale_context: &mut ScaleContext,
-    cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    cache: &mut GlyphCache,
     buffer: &mut [u32],
     width: u32,
     height: u32,
@@ -7635,6 +7951,7 @@ fn draw_shaped_run(
     let scale = run_width as f32 / total_advance;
     let clip_left = x_start as i32;
     let clip_right = x_start.saturating_add(run_width) as i32;
+    let clip = active_clip();
     let mut pen = x_start as f32;
     for shaped in glyphs {
         if shaped.id != 0 {
@@ -7644,11 +7961,11 @@ fn draw_shaped_run(
                 bold,
                 size_bits: font_size.to_bits(),
             };
-            if cache.len() >= 4096 && !cache.contains_key(&key) {
+            if cache.len() >= GLYPH_CACHE_LIMIT && !cache.contains_key(&key) {
                 cache.clear();
             }
             let glyph = cache.entry(key).or_insert_with(|| {
-                rasterize_glyph_id(&fonts[0], scale_context, shaped.id, bold, font_size)
+                rasterize_glyph_id(&fonts[0], scale_context, shaped.id, bold, false, font_size)
             });
             let glyph_x = (pen + shaped.x * scale).round() as i32 + glyph.left;
             let glyph_y =
@@ -7670,7 +7987,7 @@ fn draw_shaped_run(
                     {
                         continue;
                     }
-                    if let Some(clip) = active_clip()
+                    if let Some(clip) = clip
                         && (px < clip.x as i32
                             || py < clip.y as i32
                             || px >= clip.right() as i32
@@ -7926,7 +8243,7 @@ fn split_right_width(window_width: u32, ratio: f32) -> u32 {
 fn draw_text(
     font: &[FontFace],
     scale_context: &mut ScaleContext,
-    cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    cache: &mut GlyphCache,
     buffer: &mut [u32],
     width: u32,
     height: u32,
@@ -7951,6 +8268,7 @@ fn draw_text(
             y,
             metric,
             color,
+            false,
             false,
             font_size,
         );
@@ -8129,7 +8447,7 @@ fn measure_cell(fonts: &[FontFace], font_size: f32) -> CellMetric {
 fn draw_char(
     fonts: &[FontFace],
     scale_context: &mut ScaleContext,
-    cache: &mut HashMap<GlyphKey, CachedGlyph>,
+    cache: &mut GlyphCache,
     buffer: &mut [u32],
     width: u32,
     height: u32,
@@ -8139,21 +8457,23 @@ fn draw_char(
     cell: CellMetric,
     color: u32,
     bold: bool,
+    italic: bool,
     font_size: f32,
 ) {
-    let key = GlyphKey::Char(ch, bold, font_size.to_bits());
-    if cache.len() >= 4096 && !cache.contains_key(&key) {
+    let key = GlyphKey::Char(ch, bold, italic, font_size.to_bits());
+    if cache.len() >= GLYPH_CACHE_LIMIT && !cache.contains_key(&key) {
         cache.clear();
     }
     let glyph = cache
         .entry(key)
-        .or_insert_with(|| rasterize_glyph(fonts, scale_context, ch, bold, font_size));
+        .or_insert_with(|| rasterize_glyph(fonts, scale_context, ch, bold, italic, font_size));
     let ox = if glyph.center_horizontally {
         x as i32 + ((cell.width as i32 - glyph.width as i32) / 2).max(0)
     } else {
         x as i32 + glyph.left
     };
     let oy = y as i32 + cell.baseline as i32 - glyph.top;
+    let clip = active_clip();
     for gy in 0..glyph.height {
         for gx in 0..glyph.width {
             let alpha = u32::from(glyph.alpha[gy * glyph.width + gx]);
@@ -8165,7 +8485,7 @@ fn draw_char(
             if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
                 continue;
             }
-            if let Some(clip) = active_clip()
+            if let Some(clip) = clip
                 && (px < clip.x as i32
                     || py < clip.y as i32
                     || px >= clip.right() as i32
@@ -8200,11 +8520,21 @@ fn fallback_matches_cell(primary: &FontFace, fallback: &FontFace, font_size: f32
         && (fallback_advance - primary_advance).abs() <= primary_advance * 0.05 + 0.5
 }
 
+fn ascii_charmap(font: &FontFace) -> [u16; 128] {
+    let charmap = font.as_ref().charmap();
+    let mut map = [0u16; 128];
+    for code in 0..128u16 {
+        map[usize::from(code)] = charmap.map(char::from(code as u8));
+    }
+    map
+}
+
 fn rasterize_glyph(
     fonts: &[FontFace],
     context: &mut ScaleContext,
     ch: char,
     bold: bool,
+    italic: bool,
     font_size: f32,
 ) -> CachedGlyph {
     let font_index = fonts
@@ -8213,7 +8543,7 @@ fn rasterize_glyph(
         .unwrap_or(0);
     let font = &fonts[font_index];
     let glyph_id = font.as_ref().charmap().map(ch);
-    let mut glyph = rasterize_glyph_id(font, context, glyph_id, bold, font_size);
+    let mut glyph = rasterize_glyph_id(font, context, glyph_id, bold, italic, font_size);
     glyph.center_horizontally =
         font_index != 0 && !fallback_matches_cell(&fonts[0], font, font_size);
     glyph
@@ -8224,6 +8554,7 @@ fn rasterize_glyph_id(
     context: &mut ScaleContext,
     glyph_id: u16,
     bold: bool,
+    italic: bool,
     font_size: f32,
 ) -> CachedGlyph {
     let font_ref = font.as_ref();
@@ -8253,22 +8584,56 @@ fn rasterize_glyph_id(
             center_horizontally: false,
         };
     }
+    let mut width = image.placement.width as usize;
+    let height = image.placement.height as usize;
+    let mut alpha = image.data;
+    if italic && width > 0 && height > 0 {
+        let max_shift = height.div_ceil(4);
+        let slanted_width = width + max_shift;
+        let mut slanted = vec![0u8; slanted_width * height];
+        for gy in 0..height {
+            let shift = (height - 1 - gy) / 4;
+            let source = gy * width;
+            let target = gy * slanted_width + shift;
+            slanted[target..target + width].copy_from_slice(&alpha[source..source + width]);
+        }
+        width = slanted_width;
+        alpha = slanted;
+    }
     CachedGlyph {
         left: image.placement.left,
         top: image.placement.top,
-        width: image.placement.width as usize,
-        height: image.placement.height as usize,
-        alpha: image.data,
+        width,
+        height,
+        alpha,
         center_horizontally: false,
     }
 }
 
+/// Darken a foreground color toward the cell background for SGR dim text.
+fn dim_color(fg: u32, bg: u32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let f = (fg >> shift) & 255;
+        let b = (bg >> shift) & 255;
+        (f * 120 + b * 135) / 255
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn div255(value: u32) -> u32 {
+    (value + 1 + (value >> 8)) >> 8
+}
+
 fn blend_pixel(buffer: &mut [u32], index: usize, color: u32, alpha: u32) {
+    if alpha >= 255 {
+        buffer[index] = color & 0x00FF_FFFF;
+        return;
+    }
     let old = buffer[index];
     let inverse = 255 - alpha;
-    let r = (((color >> 16) & 255) * alpha + ((old >> 16) & 255) * inverse) / 255;
-    let g = (((color >> 8) & 255) * alpha + ((old >> 8) & 255) * inverse) / 255;
-    let b = ((color & 255) * alpha + (old & 255) * inverse) / 255;
+    let r = div255(((color >> 16) & 255) * alpha + ((old >> 16) & 255) * inverse);
+    let g = div255(((color >> 8) & 255) * alpha + ((old >> 8) & 255) * inverse);
+    let b = div255((color & 255) * alpha + (old & 255) * inverse);
     buffer[index] = (r << 16) | (g << 8) | b;
 }
 
@@ -8368,10 +8733,11 @@ mod security_tests {
     use super::{
         CellMetric, HyperlinkSpan, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT, TAB_BAR_HEIGHT,
         TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
-        cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_style_kind,
-        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, fonts,
-        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, key_text,
-        load_font, measure_cell, modal_rect, normalize_tab_name, paste_line_count, percentile_ms,
+        cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_should_show,
+        cursor_style_kind, decode_osc52, dim_color, div255, effective_high_contrast,
+        encode_mouse_event, find_screen_matches, fit_text, fonts, grid_size, hyperlink_contains,
+        is_invisible_format_char, is_multiline_paste, key_text, load_font, measure_cell,
+        modal_rect, normalize_tab_name, output_frame_due, paste_line_count, percentile_ms,
         rasterize_glyph, sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
         scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
         should_trim_working_set, terminal_key_bytes, top_bar_layout, unique_tab_names,
@@ -8555,6 +8921,79 @@ mod security_tests {
     }
 
     #[test]
+    fn osc52_writes_are_bounded_and_strip_terminal_controls() {
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "hello\nworld\t!",
+        );
+        assert_eq!(
+            decode_osc52(&[b"52", b"c", encoded.as_bytes()]).as_deref(),
+            Some("hello\nworld\t!")
+        );
+        let dirty = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "a\x1b[31m\u{202e}b\r\n",
+        );
+        assert_eq!(
+            decode_osc52(&[b"52", b"c", dirty.as_bytes()]).as_deref(),
+            Some("a[31mb\n")
+        );
+        assert!(decode_osc52(&[b"52", b"c", b"?"]).is_none());
+        assert!(decode_osc52(&[b"52", b"c", b"not-base64!"]).is_none());
+        assert!(decode_osc52(&[b"52", b"s9", encoded.as_bytes()]).is_none());
+        let oversized = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "x".repeat(super::MAX_OSC52_TEXT_BYTES + 1),
+        );
+        assert!(decode_osc52(&[b"52", b"c", oversized.as_bytes()]).is_none());
+    }
+
+    #[test]
+    fn osc52_callback_queues_decoded_clipboard_text() {
+        let callbacks = TerminalCallbacks::default();
+        let pending = callbacks.osc52.clone();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(40).unwrap(),
+            8,
+            callbacks,
+        );
+        parser.process(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(pending.lock().unwrap().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn dim_color_and_fast_division_preserve_channel_math() {
+        assert_eq!(dim_color(0x00FF_FFFF, 0x0000_0000), 0x0078_7878);
+        assert_eq!(dim_color(0x0000_0000, 0x00FF_FFFF), 0x0087_8787);
+        // Blend channels stay in 0..=255*255, where this division is exact.
+        for value in [0u32, 1, 254, 255, 256, 32_512, 65_024, 65_025] {
+            assert_eq!(div255(value), value / 255, "value {value}");
+        }
+    }
+
+    #[test]
+    fn cursor_blink_phase_responds_to_focus_and_recent_input() {
+        let ms = Duration::from_millis;
+        assert!(cursor_should_show(false, true, ms(1000), None));
+        assert!(cursor_should_show(true, false, ms(1000), None));
+        assert!(cursor_should_show(true, true, ms(0), None));
+        assert!(cursor_should_show(true, true, ms(529), None));
+        assert!(!cursor_should_show(true, true, ms(530), None));
+        assert!(!cursor_should_show(true, true, ms(1059), None));
+        assert!(cursor_should_show(true, true, ms(1060), None));
+        assert!(cursor_should_show(true, true, ms(2500), Some(ms(2000))));
+        assert!(!cursor_should_show(true, true, ms(2600), Some(ms(2000))));
+    }
+
+    #[test]
+    fn output_frame_pacing_coalesces_rapid_redraws() {
+        assert!(output_frame_due(None));
+        assert!(!output_frame_due(Some(Duration::from_millis(4))));
+        assert!(output_frame_due(Some(Duration::from_millis(8))));
+    }
+
+    #[test]
     fn cell_height_reserves_positive_descent_below_the_baseline() {
         let (height, baseline) = cell_vertical_metrics(13.1, 3.1, 0.0, 15.0);
         assert_eq!(baseline, 14);
@@ -8587,10 +9026,15 @@ mod security_tests {
 
     #[test]
     fn glyph_cache_key_differs_between_font_sizes() {
-        let small = super::GlyphKey::Char('A', false, 15.0f32.to_bits());
-        let large = super::GlyphKey::Char('A', false, 32.0f32.to_bits());
+        let small = super::GlyphKey::Char('A', false, false, 15.0f32.to_bits());
+        let large = super::GlyphKey::Char('A', false, false, 32.0f32.to_bits());
+        let italic = super::GlyphKey::Char('A', false, true, 15.0f32.to_bits());
         assert_ne!(small, large);
-        assert_eq!(small, super::GlyphKey::Char('A', false, 15.0f32.to_bits()));
+        assert_ne!(small, italic);
+        assert_eq!(
+            small,
+            super::GlyphKey::Char('A', false, false, 15.0f32.to_bits())
+        );
     }
 
     #[test]
@@ -8609,7 +9053,10 @@ mod security_tests {
             assert!(metric.height >= 1);
             assert!(metric.baseline <= metric.height);
             for ch in "AaMmeé0┌─┐█▓▒░λЖΩ✓→漢🙂".chars() {
-                let glyph = rasterize_glyph(&fonts, &mut context, ch, false, size);
+                let glyph = rasterize_glyph(&fonts, &mut context, ch, false, false, size);
+                let italic = rasterize_glyph(&fonts, &mut context, ch, false, true, size);
+                assert!(italic.width >= glyph.width);
+                assert_eq!(italic.alpha.len(), italic.width * italic.height);
                 assert!(
                     glyph.width <= size as usize * 4 + 64,
                     "glyph U+{:04X} width {} at size {size}",
