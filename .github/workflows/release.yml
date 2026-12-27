@@ -68,11 +68,11 @@ jobs:
           python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
           mv "$bom_file" sbom.cdx.json
       - name: Attest build provenance
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/release/*.tar.gz
       - name: Attest release SBOM
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/release/*.tar.gz
           sbom-path: sbom.cdx.json
@@ -118,11 +118,11 @@ jobs:
           python3 -c 'import json,sys; bom=json.load(open(sys.argv[1], encoding="utf-8")); assert bom["bomFormat"] == "CycloneDX"' "$bom_file"
           mv "$bom_file" sbom.cdx.json
       - name: Attest build provenance
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/release/*.tar.gz
       - name: Attest release SBOM
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/release/*.tar.gz
           sbom-path: sbom.cdx.json
@@ -177,13 +177,13 @@ jobs:
           }
           Move-Item -LiteralPath $bomFile.FullName -Destination "sbom.cdx.json"
       - name: Attest build provenance
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             dist/release/*.zip
             dist/release/*-setup.exe
       - name: Attest release SBOM
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             dist/release/*.zip
