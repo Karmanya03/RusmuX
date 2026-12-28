@@ -65,6 +65,7 @@ const PLUS_BUTTON_WIDTH: u32 = 32;
 const STATUS_PILL_WIDTH: u32 = 132;
 const MIN_WINDOW_WIDTH: u32 = 480;
 const MIN_WINDOW_HEIGHT: u32 = 320;
+const MAX_CLICK_CURSOR_STEPS: u16 = 512;
 const MAX_TAB_NAME_CHARS: usize = 16;
 const MAX_TERMINAL_TABS: usize = 32;
 const SPLIT_GUTTER: u32 = 2;
@@ -419,6 +420,11 @@ const SHORTCUT_HELP: &[(&str, &str)] = &[
     (
         "Double-click / Triple-click",
         "Select a word / select a line",
+    ),
+    ("Click prompt row", "Move the shell cursor on the same row"),
+    (
+        "Click in panels",
+        "Select rows, click values, wheel scrolls, click outside closes",
     ),
     ("Drag the scrollbar", "Scroll the active pane"),
     ("Wheel on the tab bar", "Previous / next tab"),
@@ -907,6 +913,7 @@ struct App {
     click_count: u8,
     last_tab_click: Option<(Instant, u32)>,
     selecting: bool,
+    selection_dragged: bool,
     clipboard: Option<arboard::Clipboard>,
     cursor_position: (f64, f64),
     should_exit: bool,
@@ -1714,6 +1721,208 @@ fn accumulate_wheel(remainder: &mut f64, lines: f64) -> i32 {
     steps
 }
 
+/// Arrow-key bytes that move the shell cursor from `cursor` to `target` when
+/// the user plain-clicks on the typing line. Only same-row clicks are moved.
+fn click_cursor_move_bytes(
+    cursor: (u16, u16),
+    target: (u16, u16),
+    cols: u16,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    if cursor.0 != target.0 || target.1 >= cols || cursor.1 == target.1 {
+        return None;
+    }
+    let key = if target.1 < cursor.1 {
+        NamedKey::ArrowLeft
+    } else {
+        NamedKey::ArrowRight
+    };
+    let sequence = cursor_key_bytes(&key, application_cursor)?;
+    let presses = usize::from(cursor.1.abs_diff(target.1).min(MAX_CLICK_CURSOR_STEPS));
+    let mut bytes = Vec::with_capacity(sequence.len() * presses);
+    for _ in 0..presses {
+        bytes.extend_from_slice(sequence);
+    }
+    Some(bytes)
+}
+
+fn settings_panel_geometry(size: PhysicalSize<u32>, ui_metric: CellMetric) -> SettingsGeometry {
+    let rect = Rect::new(
+        16,
+        TAB_BAR_HEIGHT + 8,
+        size.width.saturating_sub(32),
+        size.height.saturating_sub(TAB_BAR_HEIGHT + 18),
+    );
+    let header_h = (12 + ui_metric.height * 2 + 22).max(62);
+    let footer_h = 36;
+    let list_top = rect.y + header_h;
+    let row_height = (ui_metric.height + 6).max(24);
+    let list_height = rect.h.saturating_sub(header_h + footer_h);
+    let visible_rows = (list_height / row_height).max(1) as usize;
+    let value_offset = (rect.w * 52 / 100).max(240).min(rect.w.saturating_sub(120));
+    SettingsGeometry {
+        rect,
+        list_top,
+        row_height,
+        visible_rows,
+        value_offset,
+    }
+}
+
+fn settings_layout_lines(entries: &[(SettingId, &'static str, String)]) -> Vec<(bool, usize)> {
+    let mut lines = Vec::with_capacity(entries.len() + 5);
+    let mut last_section = "";
+    for (index, (id, _, _)) in entries.iter().enumerate() {
+        let section = id.section();
+        if section != last_section {
+            lines.push((true, 0));
+            last_section = section;
+        }
+        lines.push((false, index));
+    }
+    lines
+}
+
+fn settings_first_line(line_count: usize, selected_line: usize, visible_rows: usize) -> usize {
+    let max_first = line_count.saturating_sub(visible_rows);
+    if selected_line >= visible_rows {
+        (selected_line + 1 - visible_rows).min(max_first)
+    } else {
+        0
+    }
+}
+
+fn settings_click_target(
+    size: PhysicalSize<u32>,
+    ui_metric: CellMetric,
+    entries: &[(SettingId, &'static str, String)],
+    selected_index: usize,
+    x: u32,
+    y: u32,
+) -> Option<(usize, bool)> {
+    let geometry = settings_panel_geometry(size, ui_metric);
+    if !geometry.rect.contains(x, y) || y < geometry.list_top {
+        return None;
+    }
+    let row = ((y - geometry.list_top) / geometry.row_height.max(1)) as usize;
+    if row >= geometry.visible_rows {
+        return None;
+    }
+    let lines = settings_layout_lines(entries);
+    let selected_line = lines
+        .iter()
+        .position(|&(is_header, index)| !is_header && index == selected_index)
+        .unwrap_or(0);
+    let first_line = settings_first_line(lines.len(), selected_line, geometry.visible_rows);
+    let &(is_header, index) = lines.get(first_line + row)?;
+    if is_header {
+        return None;
+    }
+    Some((index, x >= geometry.rect.x + geometry.value_offset))
+}
+
+fn palette_geometry(
+    size: PhysicalSize<u32>,
+    ui_metric: CellMetric,
+    match_count: usize,
+    selection: usize,
+) -> (Rect, u32, u32, usize, usize) {
+    let row_h = (ui_metric.height * 2 + 12).max(40);
+    let row_total = match_count.max(1);
+    let desired_h = 96 + row_total.min(8) as u32 * row_h + 36;
+    let rect = modal_rect(size, 740, desired_h, 16);
+    let footer_y = rect.bottom().saturating_sub(36);
+    let rows_top = rect.y + 96;
+    let list_height = footer_y.saturating_sub(rows_top + 6);
+    let visible_rows = (list_height / row_h).max(1) as usize;
+    let selection = if match_count == 0 {
+        0
+    } else {
+        selection.min(match_count - 1)
+    };
+    let first_row = selection.saturating_sub(visible_rows.saturating_sub(1));
+    (rect, rows_top, row_h, visible_rows, first_row)
+}
+
+fn resource_geometry(
+    size: PhysicalSize<u32>,
+    ui_metric: CellMetric,
+    selection: usize,
+) -> (Rect, u32, u32, usize, usize) {
+    let rect = modal_rect(
+        size,
+        880,
+        size.height.saturating_sub(TAB_BAR_HEIGHT + 32),
+        16,
+    );
+    let footer_y = rect.bottom().saturating_sub(30);
+    let rows_top = rect.y + 12 + (ui_metric.height + 2) * 4 + 14;
+    let row_h = (ui_metric.height + 8).max(22);
+    let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+    let first_row = selection.saturating_sub(visible_rows.saturating_sub(1));
+    (rect, rows_top, row_h, visible_rows, first_row)
+}
+
+fn history_search_geometry(
+    size: PhysicalSize<u32>,
+    ui_metric: CellMetric,
+    selection: usize,
+) -> (Rect, u32, u32, usize, usize) {
+    let rect = modal_rect(
+        size,
+        880,
+        size.height.saturating_sub(TAB_BAR_HEIGHT + 32).min(390),
+        16,
+    );
+    let footer_y = rect.bottom().saturating_sub(32);
+    let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
+    let row_h = (ui_metric.height * 2 + 10).max(38);
+    let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+    let first = selection.saturating_sub(visible_rows.saturating_sub(1));
+    (rect, rows_top, row_h, visible_rows, first)
+}
+
+fn help_panel_geometry(size: PhysicalSize<u32>, ui_metric: CellMetric, panel: usize) -> Rect {
+    let row_h = (ui_metric.height + 10).max(26);
+    let total_rows = if panel == 0 {
+        SHORTCUT_HELP.len()
+    } else {
+        ABOUT_LINES.len()
+    };
+    let desired_h = 104 + total_rows.min(14) as u32 * row_h;
+    modal_rect(size, 740, desired_h, 16)
+}
+
+fn command_blocks_geometry(
+    size: PhysicalSize<u32>,
+    ui_metric: CellMetric,
+    block_count: usize,
+) -> (Rect, u32, u32, usize) {
+    let row_h = (ui_metric.height + 8).max(24);
+    let desired_h = 96 + block_count.clamp(1, 8) as u32 * row_h + 36;
+    let rect = modal_rect(size, 780, desired_h, 16);
+    let footer_y = rect.bottom().saturating_sub(34);
+    let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
+    let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
+    (rect, rows_top, row_h, visible_rows)
+}
+
+fn list_row_at(rows_top: u32, row_h: u32, visible_rows: usize, y: u32) -> Option<usize> {
+    if y < rows_top || row_h == 0 {
+        return None;
+    }
+    let row = ((y - rows_top) / row_h) as usize;
+    (row < visible_rows).then_some(row)
+}
+
+struct SettingsGeometry {
+    rect: Rect,
+    list_top: u32,
+    row_height: u32,
+    visible_rows: usize,
+    value_offset: u32,
+}
+
 fn cursor_style_kind(
     style: vt100::CursorStyle,
     configured: settings::CursorShape,
@@ -2402,6 +2611,7 @@ enum SettingId {
     WindowDecorations,
     RememberWindowSize,
     CopyOnSelect,
+    MouseClickCursor,
     StartupBanner,
     Bell,
     RestoreSession,
@@ -2429,6 +2639,7 @@ impl SettingId {
             | Self::Accent => "Appearance",
             Self::WindowDecorations | Self::RememberWindowSize | Self::CopyOnSelect => "Window",
             Self::Scrollback
+            | Self::MouseClickCursor
             | Self::Bell
             | Self::StartupBanner
             | Self::HighContrast
@@ -2746,6 +2957,7 @@ fn main() -> Result<()> {
         click_count: 0,
         last_tab_click: None,
         selecting: false,
+        selection_dragged: false,
         clipboard,
         cursor_position: (0.0, 0.0),
         should_exit: false,
@@ -3004,7 +3216,20 @@ fn main() -> Result<()> {
                         }
                     }
                     WindowEvent::MouseWheel { delta, .. } => {
-                        if app.modal_overlay_open() || app.banner_visible {
+                        if app.modal_overlay_open() {
+                            let lines = match delta {
+                                winit::event::MouseScrollDelta::LineDelta(_, y) => {
+                                    f64::from(y) * 3.0
+                                }
+                                winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 8.0,
+                            };
+                            let steps = accumulate_wheel(&mut app.wheel_line_remainder, lines);
+                            if steps != 0 {
+                                app.scroll_active_overlay(steps);
+                            }
+                            return;
+                        }
+                        if app.banner_visible {
                             return;
                         }
                         if (MENU_BAR_HEIGHT..TAB_BAR_HEIGHT)
@@ -3144,6 +3369,9 @@ fn main() -> Result<()> {
                         let previous_cell = app.mouse_cell;
                         app.mouse_cell = app.pixel_to_cell(position.x, position.y);
                         if app.selecting {
+                            if app.selection_start != Some(app.mouse_cell) {
+                                app.selection_dragged = true;
+                            }
                             app.selection_end = Some(app.mouse_cell);
                             app.window.request_redraw();
                         } else if app.mouse_cell != previous_cell {
@@ -3193,6 +3421,14 @@ fn main() -> Result<()> {
                             return;
                         }
                         if app.modal_overlay_open() {
+                            if state == ElementState::Pressed
+                                && button == winit::event::MouseButton::Left
+                            {
+                                let x = app.cursor_position.0.max(0.0) as u32;
+                                let y = app.cursor_position.1.max(0.0) as u32;
+                                app.handle_overlay_click(x, y);
+                                app.window.request_redraw();
+                            }
                             return;
                         }
                         if state == ElementState::Pressed && app.banner_visible {
@@ -3442,13 +3678,20 @@ fn main() -> Result<()> {
                                         app.select_word_or_line(app.click_count == 3);
                                     } else {
                                         app.selecting = true;
+                                        app.selection_dragged = false;
                                         app.selection_start = Some(app.mouse_cell);
                                         app.selection_end = Some(app.mouse_cell);
                                     }
                                 }
                                 ElementState::Released => {
                                     app.selecting = false;
-                                    if app.settings.copy_on_select
+                                    if app.click_count == 1 && !app.selection_dragged {
+                                        app.selection_start = None;
+                                        app.selection_end = None;
+                                        if app.pointer_in_active_terminal() {
+                                            app.click_to_move_cursor();
+                                        }
+                                    } else if app.settings.copy_on_select
                                         && app
                                             .selection_start
                                             .is_some_and(|start| start != app.mouse_cell)
@@ -5293,6 +5536,11 @@ impl App {
                 on_off(self.settings.copy_on_select),
             ),
             (
+                SettingId::MouseClickCursor,
+                "Click moves cursor",
+                on_off(self.settings.mouse_click_cursor),
+            ),
+            (
                 SettingId::Scrollback,
                 "Scrollback",
                 format!("< {} lines >", self.settings.scrollback),
@@ -5385,6 +5633,236 @@ impl App {
         copied
     }
 
+    fn click_to_move_cursor(&mut self) {
+        if !self.settings.mouse_click_cursor
+            || self.input_locked
+            || self.modifiers.shift_key()
+            || self.modifiers.control_key()
+            || self.modifiers.super_key()
+            || self.modifiers.alt_key()
+            || self.banner_visible
+        {
+            return;
+        }
+        let click = self.mouse_cell;
+        let terminal = self.active_terminal();
+        let screen = terminal.parser.screen();
+        if screen.alternate_screen() || screen.hide_cursor() || terminal.scroll != 0 {
+            return;
+        }
+        let cols = screen.size().1.get();
+        let bytes = click_cursor_move_bytes(
+            screen.cursor_position(),
+            click,
+            cols,
+            screen.application_cursor(),
+        );
+        if let Some(bytes) = bytes {
+            self.write_input(&bytes);
+        }
+    }
+
+    fn run_palette_selection(&mut self) {
+        let matches = self.filtered_palette_actions();
+        if let Some(&index) = matches.get(self.palette_selection) {
+            let action = &actions::QUICK_ACTIONS[index];
+            let runner = self.action_shell();
+            let args = runner.command_args(action.command_for(runner.kind));
+            let result = self.open_tab(Some(runner.program), args, Some(action.title.to_owned()));
+            if let Err(err) = result {
+                eprintln!("rusmux: could not start task: {err:#}");
+            }
+            self.palette_open = false;
+        }
+    }
+
+    fn handle_overlay_click(&mut self, x: u32, y: u32) {
+        let size = self.window.inner_size();
+        let ui_metric = self.ui_metric;
+        match self.active_overlay() {
+            Some(OverlayKind::Settings) => {
+                let entries = self.settings_entries();
+                let rect = settings_panel_geometry(size, ui_metric).rect;
+                if !rect.contains(x, y) {
+                    self.settings_open = false;
+                    return;
+                }
+                let selected = self.settings_selection.min(entries.len().saturating_sub(1));
+                if let Some((index, is_value)) =
+                    settings_click_target(size, ui_metric, &entries, selected, x, y)
+                {
+                    self.settings_selection = index;
+                    if is_value {
+                        self.adjust_setting(1);
+                    }
+                }
+            }
+            Some(OverlayKind::Palette) => {
+                let matches = self.filtered_palette_actions();
+                let selection = self.palette_selection.min(matches.len().saturating_sub(1));
+                let (rect, rows_top, row_h, visible_rows, first_row) =
+                    palette_geometry(size, ui_metric, matches.len(), selection);
+                if !rect.contains(x, y) {
+                    self.palette_open = false;
+                    return;
+                }
+                if let Some(offset) = list_row_at(rows_top, row_h, visible_rows, y) {
+                    let position = first_row + offset;
+                    if position < matches.len() {
+                        if position == selection {
+                            self.run_palette_selection();
+                        } else {
+                            self.palette_selection = position;
+                        }
+                    }
+                }
+            }
+            Some(OverlayKind::Resource) => {
+                let count = self.resource_entry_count();
+                let (rect, rows_top, row_h, visible_rows, first_row) =
+                    resource_geometry(size, ui_metric, self.resource_selection);
+                if !rect.contains(x, y) {
+                    self.resource_panel_open = false;
+                    return;
+                }
+                if let Some(offset) = list_row_at(rows_top, row_h, visible_rows, y) {
+                    let index = first_row + offset;
+                    if index < count {
+                        if index == self.resource_selection {
+                            self.toggle_resource_pause();
+                        } else {
+                            self.resource_selection = index;
+                        }
+                    }
+                }
+            }
+            Some(OverlayKind::HistorySearch) => {
+                let count = self.history_matches.len();
+                let (rect, rows_top, row_h, visible_rows, first_row) =
+                    history_search_geometry(size, ui_metric, self.history_selection);
+                if !rect.contains(x, y) {
+                    self.history_search_query = None;
+                    return;
+                }
+                if let Some(offset) = list_row_at(rows_top, row_h, visible_rows, y) {
+                    let index = first_row + offset;
+                    if index < count {
+                        self.history_selection = index;
+                    }
+                }
+            }
+            Some(OverlayKind::Help) => {
+                if let Some(panel) = self.help_panel {
+                    let rect = help_panel_geometry(size, ui_metric, panel);
+                    if !rect.contains(x, y) {
+                        self.help_panel = None;
+                    }
+                }
+            }
+            Some(OverlayKind::CommandBlocks) => {
+                let count = self
+                    .active_terminal()
+                    .command_blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .blocks
+                    .len()
+                    .min(8);
+                let (rect, _, _, _) = command_blocks_geometry(size, ui_metric, count);
+                if !rect.contains(x, y) {
+                    self.command_blocks_open = false;
+                }
+            }
+            Some(OverlayKind::Search) => {
+                let rect = modal_rect(size, 540, 128, 16);
+                if !rect.contains(x, y) {
+                    self.search_query = None;
+                    self.search_match_row = None;
+                    self.search_performed = false;
+                }
+            }
+            Some(OverlayKind::PendingPaste) => {
+                let risk_rows = self.pending_paste_risks.len().min(4) as u32;
+                let desired_h = if self.pending_paste_risks.is_empty() {
+                    132
+                } else {
+                    150 + risk_rows * (ui_metric.height + 5)
+                };
+                let rect = modal_rect(size, 580, desired_h, 16);
+                if !rect.contains(x, y) {
+                    self.pending_paste = None;
+                    self.pending_paste_risks.clear();
+                }
+            }
+            Some(OverlayKind::Rename) => {
+                let rect = modal_rect(size, 480, 112, 16);
+                if !rect.contains(x, y) {
+                    self.rename_input = None;
+                }
+            }
+            Some(OverlayKind::LinkPrompt) => {
+                let rect = modal_rect(size, 640, 172, 16);
+                if !rect.contains(x, y) {
+                    self.link_prompt = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn scroll_active_overlay(&mut self, steps: i32) {
+        let up = steps > 0;
+        let delta = steps.unsigned_abs() as usize;
+        match self.active_overlay() {
+            Some(OverlayKind::Settings) => {
+                let count = self.settings_entries().len();
+                self.settings_selection = if up {
+                    self.settings_selection.saturating_sub(delta)
+                } else {
+                    (self.settings_selection + delta).min(count.saturating_sub(1))
+                };
+            }
+            Some(OverlayKind::Palette) => {
+                let count = self.filtered_palette_actions().len();
+                self.palette_selection = if up {
+                    self.palette_selection.saturating_sub(delta)
+                } else {
+                    (self.palette_selection + delta).min(count.saturating_sub(1))
+                };
+            }
+            Some(OverlayKind::Resource) => {
+                let last = self.resource_entry_count().saturating_sub(1);
+                self.resource_selection = if up {
+                    self.resource_selection.saturating_sub(delta)
+                } else {
+                    (self.resource_selection + delta).min(last)
+                };
+            }
+            Some(OverlayKind::HistorySearch) => {
+                let last = self.history_matches.len().saturating_sub(1);
+                self.history_selection = if up {
+                    self.history_selection.saturating_sub(delta)
+                } else {
+                    (self.history_selection + delta).min(last)
+                };
+            }
+            Some(OverlayKind::Help) => {
+                let total = if self.help_panel == Some(0) {
+                    SHORTCUT_HELP.len()
+                } else {
+                    ABOUT_LINES.len()
+                };
+                self.help_scroll = if up {
+                    self.help_scroll.saturating_sub(delta)
+                } else {
+                    (self.help_scroll + delta).min(total.saturating_sub(1))
+                };
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
     fn adjust_setting(&mut self, direction: i8) {
         let Some(setting) = self
             .settings_entries()
@@ -5468,6 +5946,9 @@ impl App {
             }
             SettingId::CopyOnSelect => {
                 self.settings.copy_on_select = !self.settings.copy_on_select;
+            }
+            SettingId::MouseClickCursor => {
+                self.settings.mouse_click_cursor = !self.settings.mouse_click_cursor;
             }
             SettingId::StartupBanner => {
                 self.settings.startup_banner = !self.settings.startup_banner;
@@ -5750,17 +6231,7 @@ impl App {
                 self.palette_selection = 0;
             }
             Key::Named(NamedKey::Enter) => {
-                if let Some(&index) = matches.get(self.palette_selection) {
-                    let action = &actions::QUICK_ACTIONS[index];
-                    let runner = self.action_shell();
-                    let args = runner.command_args(action.command_for(runner.kind));
-                    let result =
-                        self.open_tab(Some(runner.program), args, Some(action.title.to_owned()));
-                    if let Err(err) = result {
-                        eprintln!("rusmux: could not start task: {err:#}");
-                    }
-                    self.palette_open = false;
-                }
+                self.run_palette_selection();
             }
             Key::Character(ref text)
                 if !self.modifiers.control_key() && !self.modifiers.super_key() =>
@@ -6923,8 +7394,7 @@ impl App {
             } else {
                 ABOUT_LINES.len()
             };
-            let desired_h = 104 + total_rows.min(14) as u32 * row_h;
-            let rect = modal_rect(size, 740, desired_h, 16);
+            let rect = help_panel_geometry(size, ui_metric, panel);
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0010_1622);
             ui_rect!(rect.x, rect.y, rect.w, 2, accent);
@@ -7027,11 +7497,12 @@ impl App {
             const PANEL_LABEL: u32 = 0x00C3_CAD6;
             const PANEL_MUTED: u32 = 0x0091_9AB0;
             const PANEL_SELECTED: u32 = 0x001D_3345;
-            let panel_x = 16;
-            let panel_y = TAB_BAR_HEIGHT + 8;
-            let panel_w = size.width.saturating_sub(panel_x * 2);
-            let panel_h = size.height.saturating_sub(panel_y + 10);
-            let rect = Rect::new(panel_x, panel_y, panel_w, panel_h);
+            let geometry = settings_panel_geometry(size, ui_metric);
+            let rect = geometry.rect;
+            let panel_x = rect.x;
+            let panel_y = rect.y;
+            let panel_w = rect.w;
+            let panel_h = rect.h;
             let _clip = ClipGuard::new(rect);
             ui_rect!(panel_x, panel_y, panel_w, panel_h, PANEL_BG);
             ui_rect!(panel_x, panel_y, panel_w, 2, PANEL_ACCENT);
@@ -7089,10 +7560,10 @@ impl App {
                 1,
                 PANEL_BORDER
             );
-            let list_top = panel_y + header_h;
-            let row_height = (ui_metric.height + 6).max(24);
+            let list_top = geometry.list_top;
+            let row_height = geometry.row_height;
             let list_height = panel_h.saturating_sub(header_h + footer_h);
-            let visible_rows = (list_height / row_height).max(1) as usize;
+            let visible_rows = geometry.visible_rows;
             let selected_index = self
                 .settings_selection
                 .min(settings_entries.len().saturating_sub(1));
@@ -7110,15 +7581,8 @@ impl App {
                 .iter()
                 .position(|&(is_header, index, _, _)| !is_header && index == selected_index)
                 .unwrap_or(0);
-            let max_first = lines.len().saturating_sub(visible_rows);
-            let first_line = if selected_line >= visible_rows {
-                (selected_line + 1 - visible_rows).min(max_first)
-            } else {
-                0
-            };
-            let value_offset = (panel_w * 52 / 100)
-                .max(240)
-                .min(panel_w.saturating_sub(120));
+            let first_line = settings_first_line(lines.len(), selected_line, visible_rows);
+            let value_offset = geometry.value_offset;
             let max_value_chars = ((panel_w.saturating_sub(value_offset + 26))
                 / ui_metric.width.max(1))
             .max(4) as usize;
@@ -7206,7 +7670,7 @@ impl App {
                 panel_x + 24,
                 footer_separator_y + 10,
                 &fit_text(
-                    "Up/Down select   Left/Right change   Enter action   Esc close",
+                    "Click select · Click value change · Up/Down · Esc close",
                     panel_w.saturating_sub(48),
                     ui_metric,
                 ),
@@ -7216,10 +7680,12 @@ impl App {
             let runner = palette_shell
                 .as_ref()
                 .expect("palette shell is detected while the palette is open");
-            let row_h = (ui_metric.height * 2 + 12).max(40);
-            let row_total = palette_matches.len().max(1);
-            let desired_h = 96 + row_total.min(8) as u32 * row_h + 36;
-            let rect = modal_rect(size, 740, desired_h, 16);
+            let (rect, rows_top, row_h, visible_rows, first_row) = palette_geometry(
+                size,
+                ui_metric,
+                palette_matches.len(),
+                self.palette_selection,
+            );
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
             ui_rect!(rect.x, rect.y, rect.w, 2, accent);
@@ -7255,7 +7721,6 @@ impl App {
                 &query_line,
                 foreground
             );
-            let header_h = 96;
             let footer_h = 36;
             let footer_y = rect.bottom().saturating_sub(footer_h);
             ui_rect!(
@@ -7265,9 +7730,6 @@ impl App {
                 1,
                 0x002B_3042
             );
-            let rows_top = rect.y + header_h;
-            let list_height = footer_y.saturating_sub(rows_top + 6);
-            let visible_rows = (list_height / row_h).max(1) as usize;
             if palette_matches.is_empty() {
                 ui_text!(
                     rect.x + 20,
@@ -7283,7 +7745,6 @@ impl App {
                 let selection = self
                     .palette_selection
                     .min(palette_matches.len().saturating_sub(1));
-                let first_row = selection.saturating_sub(visible_rows.saturating_sub(1));
                 for (offset, &index) in palette_matches
                     .iter()
                     .skip(first_row)
@@ -7339,7 +7800,7 @@ impl App {
                 }
             }
             let footer = format!(
-                "{} match{} · Up/Down select · Enter run in a new tab · Esc close",
+                "{} match{} · Click select, click again to run · Up/Down · Esc close",
                 palette_matches.len(),
                 if palette_matches.len() == 1 { "" } else { "es" }
             );
@@ -7350,12 +7811,8 @@ impl App {
                 accent
             );
         } else if overlay == Some(OverlayKind::Resource) {
-            let rect = modal_rect(
-                size,
-                880,
-                size.height.saturating_sub(TAB_BAR_HEIGHT + 32),
-                16,
-            );
+            let (rect, rows_top, row_h, visible_rows, first_row) =
+                resource_geometry(size, ui_metric, self.resource_selection);
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
             ui_rect!(rect.x, rect.y, rect.w, 2, accent);
@@ -7418,12 +7875,6 @@ impl App {
                 1,
                 0x002B_3042
             );
-            let rows_top = rect.y + 12 + (ui_metric.height + 2) * 4 + 14;
-            let row_h = (ui_metric.height + 8).max(22);
-            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
-            let first_row = self
-                .resource_selection
-                .saturating_sub(visible_rows.saturating_sub(1));
             for (offset, (index, line)) in resource_lines
                 .iter()
                 .enumerate()
@@ -7458,7 +7909,7 @@ impl App {
                 rect.x + 20,
                 footer_y,
                 &fit_text(
-                    "Up/Down or PageUp/PageDown navigate  P pause/resume  Esc close  1s refresh",
+                    "Click select · Click again pause/resume · Up/Down · P · Esc close",
                     rect.w.saturating_sub(40),
                     ui_metric,
                 ),
@@ -7613,9 +8064,8 @@ impl App {
                 0x00A6_A9B6
             );
         } else if overlay == Some(OverlayKind::CommandBlocks) {
-            let row_h = (ui_metric.height + 8).max(24);
-            let desired_h = 96 + recent_blocks.len().clamp(1, 8) as u32 * row_h + 36;
-            let rect = modal_rect(size, 780, desired_h, 16);
+            let (rect, rows_top, row_h, visible_rows) =
+                command_blocks_geometry(size, ui_metric, recent_blocks.len());
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
             ui_rect!(rect.x, rect.y, rect.w, 2, accent);
@@ -7647,8 +8097,6 @@ impl App {
                 1,
                 0x002B_3042
             );
-            let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
-            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
             for (row, block) in recent_blocks.iter().take(visible_rows).enumerate() {
                 let y = rows_top + row as u32 * row_h;
                 let _row_clip = ClipGuard::new(Rect::new(
@@ -7688,12 +8136,8 @@ impl App {
         } else if overlay == Some(OverlayKind::HistorySearch)
             && let Some(query) = &self.history_search_query
         {
-            let rect = modal_rect(
-                size,
-                880,
-                size.height.saturating_sub(TAB_BAR_HEIGHT + 32).min(390),
-                16,
-            );
+            let (rect, rows_top, row_h, visible_rows, first) =
+                history_search_geometry(size, ui_metric, self.history_selection);
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
             ui_rect!(rect.x, rect.y, rect.w, 2, accent);
@@ -7726,12 +8170,6 @@ impl App {
                 1,
                 0x002B_3042
             );
-            let rows_top = rect.y + 14 + (ui_metric.height + 4) * 2 + 10;
-            let row_h = (ui_metric.height * 2 + 10).max(38);
-            let visible_rows = (footer_y.saturating_sub(rows_top + 8) / row_h).max(1) as usize;
-            let first = self
-                .history_selection
-                .saturating_sub(visible_rows.saturating_sub(1));
             for (offset, (index, entry)) in history_matches
                 .iter()
                 .enumerate()
@@ -9586,18 +10024,19 @@ mod stress_tests;
 #[cfg(test)]
 mod security_tests {
     use super::{
-        CellMetric, HyperlinkSpan, KeyEncoding, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT,
-        TAB_BAR_HEIGHT, TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, accumulate_wheel,
-        append_sanitized_text, can_pause_terminal, cell_vertical_metrics, concise_tab_title,
-        cursor_key_bytes, cursor_should_show, cursor_style_kind, decode_osc52, dim_color, div255,
-        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, fonts,
-        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, key_text,
-        load_font, measure_cell, modal_rect, normalize_tab_name, output_frame_due,
-        paste_line_count, percentile_ms, rasterize_glyph, sanitize_paste_text,
-        sanitize_snapshot_line, sanitize_window_title, scrollback_snapshot_from_parser,
-        scrollbar_thumb_position, settings, should_throttle_child, should_trim_working_set,
-        terminal_key_bytes, terminal_key_bytes_with, top_bar_layout, unique_tab_names,
-        validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
+        CellMetric, HyperlinkSpan, KeyEncoding, MAX_CLICK_CURSOR_STEPS, MAX_TAB_NAME_CHARS,
+        MENU_BAR_HEIGHT, SettingId, TAB_BAR_HEIGHT, TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout,
+        accumulate_wheel, append_sanitized_text, can_pause_terminal, cell_vertical_metrics,
+        click_cursor_move_bytes, concise_tab_title, cursor_key_bytes, cursor_should_show,
+        cursor_style_kind, decode_osc52, dim_color, div255, effective_high_contrast,
+        encode_mouse_event, find_screen_matches, fit_text, fonts, grid_size, hyperlink_contains,
+        is_invisible_format_char, is_multiline_paste, key_text, list_row_at, load_font,
+        measure_cell, modal_rect, normalize_tab_name, output_frame_due, paste_line_count,
+        percentile_ms, rasterize_glyph, sanitize_paste_text, sanitize_snapshot_line,
+        sanitize_window_title, scrollback_snapshot_from_parser, scrollbar_thumb_position, settings,
+        settings_click_target, settings_panel_geometry, should_throttle_child,
+        should_trim_working_set, terminal_key_bytes, terminal_key_bytes_with, top_bar_layout,
+        unique_tab_names, validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
     use vt100::MouseProtocolEncoding;
@@ -10293,6 +10732,78 @@ mod security_tests {
             encode_mouse_event(MouseProtocolEncoding::Utf8, 64, 0, 0, false).unwrap(),
             b"\x1b[M`!!"
         );
+    }
+
+    #[test]
+    fn click_to_move_cursor_encodes_same_row_arrow_keys_only() {
+        assert_eq!(
+            click_cursor_move_bytes((3, 5), (3, 2), 80, false).unwrap(),
+            b"\x1b[D\x1b[D\x1b[D"
+        );
+        assert_eq!(
+            click_cursor_move_bytes((3, 5), (3, 7), 80, true).unwrap(),
+            b"\x1bOC\x1bOC"
+        );
+        assert!(click_cursor_move_bytes((3, 5), (4, 5), 80, false).is_none());
+        assert!(click_cursor_move_bytes((3, 5), (3, 5), 80, false).is_none());
+        assert!(click_cursor_move_bytes((3, 5), (3, 80), 80, false).is_none());
+        let capped = click_cursor_move_bytes((0, 0), (0, 900), 1000, false).unwrap();
+        assert_eq!(capped.len(), usize::from(MAX_CLICK_CURSOR_STEPS) * 3);
+    }
+
+    #[test]
+    fn settings_click_target_maps_rows_headers_and_value_column() {
+        let metric = CellMetric {
+            width: 8,
+            height: 16,
+            baseline: 12,
+        };
+        let size = PhysicalSize::new(1024, 700);
+        let entries = vec![
+            (SettingId::Theme, "Theme", "< Midnight >".to_owned()),
+            (SettingId::FontSize, "Font size", "< 15 pt >".to_owned()),
+            (
+                SettingId::CopyOnSelect,
+                "Copy on select",
+                "< Off >".to_owned(),
+            ),
+            (
+                SettingId::MouseClickCursor,
+                "Click moves cursor",
+                "< On >".to_owned(),
+            ),
+        ];
+        let geometry = settings_panel_geometry(size, metric);
+        let row_y = |row: u32| geometry.list_top + row * geometry.row_height + 1;
+        let value_x = geometry.rect.x + geometry.value_offset + 4;
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, 80, row_y(1)),
+            Some((0, false))
+        );
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, value_x, row_y(1)),
+            Some((0, true))
+        );
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, 80, row_y(4)),
+            Some((2, false))
+        );
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, 80, row_y(3)),
+            None
+        );
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, 4, row_y(1)),
+            None
+        );
+        assert_eq!(
+            settings_click_target(size, metric, &entries, 0, 80, size.height),
+            None
+        );
+        assert_eq!(list_row_at(100, 20, 3, 99), None);
+        assert_eq!(list_row_at(100, 20, 3, 100), Some(0));
+        assert_eq!(list_row_at(100, 20, 3, 159), Some(2));
+        assert_eq!(list_row_at(100, 20, 3, 160), None);
     }
 
     #[test]

@@ -128,6 +128,7 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub show_scrollbar: bool,
     pub copy_on_select: bool,
+    pub mouse_click_cursor: bool,
     pub startup_banner: bool,
     pub bell_enabled: bool,
     pub allow_osc52: bool,
@@ -157,6 +158,7 @@ impl Default for Settings {
             cursor_blink: true,
             show_scrollbar: true,
             copy_on_select: false,
+            mouse_click_cursor: true,
             startup_banner: true,
             bell_enabled: true,
             allow_osc52: false,
@@ -418,6 +420,7 @@ mod tests {
         assert!(loaded.paste_guard);
         assert!(loaded.show_scrollbar);
         assert!(!loaded.copy_on_select);
+        assert!(loaded.mouse_click_cursor);
         assert!(loaded.startup_banner);
         assert!(loaded.bell_enabled);
         assert!(loaded.restore_session);
