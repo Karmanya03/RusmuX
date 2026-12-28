@@ -31,7 +31,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 libc = "0.2"
 
 [dev-dependencies]
-naga = { version = "29", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 
 [profile.release]
 lto = "thin"
