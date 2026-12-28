@@ -34,12 +34,14 @@ use winit::{
     event::{ElementState, Event, Ime, KeyEvent, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{Fullscreen, Icon, Window},
 };
 
 mod accessibility;
 mod actions;
 mod banner;
+mod command_guard;
 mod fonts;
 mod graphics;
 mod history;
@@ -409,6 +411,22 @@ const SHORTCUT_HELP: &[(&str, &str)] = &[
     (
         "Ctrl+Click / Command+Click",
         "Review an OSC 8 link before opening",
+    ),
+    (
+        "Right-click",
+        "Copy the selection, or paste when nothing is selected",
+    ),
+    (
+        "Double-click / Triple-click",
+        "Select a word / select a line",
+    ),
+    ("Drag the scrollbar", "Scroll the active pane"),
+    ("Wheel on the tab bar", "Previous / next tab"),
+    ("Click the status pill", "Open Preferences"),
+    ("Double-click empty tab row", "Open a new tab"),
+    (
+        "Ctrl+Shift+V / Right-click",
+        "Paste (paste guard warns on risky text)",
     ),
 ];
 
@@ -860,6 +878,8 @@ struct App {
     default_shell: Option<String>,
     default_tab_title: String,
     mouse_down: Option<u8>,
+    wheel_line_remainder: f64,
+    wheel_notch_remainder: f64,
     banner: banner::SessionBanner,
     banner_visible: bool,
     proxy: EventLoopProxy<()>,
@@ -882,12 +902,17 @@ struct App {
     selection_start: Option<(u16, u16)>,
     selection_end: Option<(u16, u16)>,
     mouse_cell: (u16, u16),
+    last_click_at: Option<Instant>,
+    last_click_cell: (u16, u16),
+    click_count: u8,
+    last_tab_click: Option<(Instant, u32)>,
     selecting: bool,
     clipboard: Option<arboard::Clipboard>,
     cursor_position: (f64, f64),
     should_exit: bool,
     dragging_split: bool,
     dragging_tab: Option<usize>,
+    dragging_scrollbar: bool,
     open_menu: Option<usize>,
     help_panel: Option<usize>,
     help_scroll: usize,
@@ -930,6 +955,7 @@ struct App {
     palette_selection: usize,
     rename_input: Option<String>,
     pending_paste: Option<String>,
+    pending_paste_risks: Vec<&'static str>,
     search_query: Option<String>,
     search_matches: Vec<usize>,
     search_selection: usize,
@@ -1679,6 +1705,15 @@ fn output_frame_due(elapsed_since_last_draw: Option<Duration>) -> bool {
     elapsed_since_last_draw.is_none_or(|elapsed| elapsed >= MIN_OUTPUT_FRAME_INTERVAL)
 }
 
+/// Convert fractional wheel lines into whole lines while keeping the remainder,
+/// so small touchpad deltas are not dropped.
+fn accumulate_wheel(remainder: &mut f64, lines: f64) -> i32 {
+    let total = *remainder + lines;
+    let steps = total.trunc() as i32;
+    *remainder = total - f64::from(steps);
+    steps
+}
+
 fn cursor_style_kind(
     style: vt100::CursorStyle,
     configured: settings::CursorShape,
@@ -1842,33 +1877,349 @@ fn control_byte(ch: char) -> Option<u8> {
     }
 }
 
-/// Encode a terminal keypress, including printable text, control characters,
-/// navigation keys, and function keys. Returns `None` when the key is a bare
-/// modifier or is reserved for an application shortcut.
-fn terminal_key_bytes(
+/// Keyboard protocol options for one terminal key event.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyEncoding {
+    application_cursor: bool,
+    kitty_flags: u16,
+    modify_other_keys: bool,
+    /// 1 = press, 2 = repeat, 3 = release.
+    event_type: u8,
+}
+
+impl KeyEncoding {
+    #[cfg(test)]
+    fn legacy(application_cursor: bool) -> Self {
+        Self {
+            application_cursor,
+            event_type: 1,
+            ..Self::default()
+        }
+    }
+}
+
+fn kitty_modifier_bits(modifiers: ModifiersState) -> u8 {
+    let mut bits = 0u8;
+    if modifiers.shift_key() {
+        bits |= 1;
+    }
+    if modifiers.alt_key() {
+        bits |= 2;
+    }
+    if modifiers.control_key() {
+        bits |= 4;
+    }
+    if modifiers.super_key() {
+        bits |= 8;
+    }
+    bits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kitty_csi_u(
+    code: u32,
+    modifiers: ModifiersState,
+    flags: u16,
+    event_type: u8,
+    shifted: Option<char>,
+    text: Option<&str>,
+) -> Vec<u8> {
+    let mut key_field = code.to_string();
+    if flags & 4 != 0
+        && modifiers.shift_key()
+        && let Some(shifted) = shifted
+        && shifted as u32 != code
+    {
+        key_field.push(':');
+        key_field.push_str(&(shifted as u32).to_string());
+    }
+    let modifier_value = 1 + kitty_modifier_bits(modifiers);
+    let text_field = if flags & 16 != 0 {
+        text.map(|value| {
+            value
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .map(|ch| (ch as u32).to_string())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    if modifier_value == 1 && event_type == 1 && text_field.is_none() {
+        return format!("\x1b[{key_field}u").into_bytes();
+    }
+    let mut params = format!("\x1b[{key_field};{modifier_value}");
+    if flags & 2 != 0 && event_type > 1 {
+        params.push(':');
+        params.push_str(&event_type.to_string());
+    }
+    if let Some(text_field) = text_field {
+        params.push(';');
+        params.push_str(&text_field);
+    }
+    params.push('u');
+    params.into_bytes()
+}
+
+enum FunctionalKey {
+    Cursor(char),
+    Tilde(u16),
+    Ss3(char),
+}
+
+fn functional_key(named: &NamedKey) -> Option<(FunctionalKey, Option<u8>)> {
+    Some(match named {
+        NamedKey::ArrowUp => (FunctionalKey::Cursor('A'), None),
+        NamedKey::ArrowDown => (FunctionalKey::Cursor('B'), None),
+        NamedKey::ArrowRight => (FunctionalKey::Cursor('C'), None),
+        NamedKey::ArrowLeft => (FunctionalKey::Cursor('D'), None),
+        NamedKey::Home => (FunctionalKey::Cursor('H'), None),
+        NamedKey::End => (FunctionalKey::Cursor('F'), None),
+        NamedKey::Delete => (FunctionalKey::Tilde(3), None),
+        NamedKey::Insert => (FunctionalKey::Tilde(2), None),
+        NamedKey::PageUp => (FunctionalKey::Tilde(5), None),
+        NamedKey::PageDown => (FunctionalKey::Tilde(6), None),
+        NamedKey::F1 => (FunctionalKey::Ss3('P'), None),
+        NamedKey::F2 => (FunctionalKey::Ss3('Q'), None),
+        NamedKey::F3 => (FunctionalKey::Ss3('R'), None),
+        NamedKey::F4 => (FunctionalKey::Ss3('S'), None),
+        NamedKey::F5 => (FunctionalKey::Tilde(15), None),
+        NamedKey::F6 => (FunctionalKey::Tilde(17), None),
+        NamedKey::F7 => (FunctionalKey::Tilde(18), None),
+        NamedKey::F8 => (FunctionalKey::Tilde(19), None),
+        NamedKey::F9 => (FunctionalKey::Tilde(20), None),
+        NamedKey::F10 => (FunctionalKey::Tilde(21), None),
+        NamedKey::F11 => (FunctionalKey::Tilde(23), None),
+        NamedKey::F12 => (FunctionalKey::Tilde(24), None),
+        NamedKey::F13 => (FunctionalKey::Ss3('P'), Some(2)),
+        NamedKey::F14 => (FunctionalKey::Ss3('Q'), Some(2)),
+        NamedKey::F15 => (FunctionalKey::Ss3('R'), Some(2)),
+        NamedKey::F16 => (FunctionalKey::Ss3('S'), Some(2)),
+        NamedKey::F17 => (FunctionalKey::Tilde(15), Some(2)),
+        NamedKey::F18 => (FunctionalKey::Tilde(17), Some(2)),
+        NamedKey::F19 => (FunctionalKey::Tilde(18), Some(2)),
+        NamedKey::F20 => (FunctionalKey::Tilde(19), Some(2)),
+        NamedKey::F21 => (FunctionalKey::Tilde(20), Some(2)),
+        NamedKey::F22 => (FunctionalKey::Tilde(21), Some(2)),
+        NamedKey::F23 => (FunctionalKey::Tilde(23), Some(2)),
+        NamedKey::F24 => (FunctionalKey::Tilde(24), Some(2)),
+        _ => return None,
+    })
+}
+
+fn functional_sequence(
+    named: &NamedKey,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+    flags: u16,
+    event_type: u8,
+) -> Option<Vec<u8>> {
+    let (kind, forced_parameter) = functional_key(named)?;
+    let parameter = forced_parameter.unwrap_or_else(|| modifier_parameter(modifiers));
+    let event = if flags & 2 != 0 { event_type } else { 1 };
+    let parameter = if event > 1 {
+        format!("{parameter}:{event}")
+    } else {
+        parameter.to_string()
+    };
+    let bytes = match kind {
+        FunctionalKey::Cursor(final_byte) => {
+            if parameter != "1" {
+                format!("\x1b[1;{parameter}{final_byte}").into_bytes()
+            } else if application_cursor {
+                format!("\x1bO{final_byte}").into_bytes()
+            } else {
+                format!("\x1b[{final_byte}").into_bytes()
+            }
+        }
+        FunctionalKey::Ss3(final_byte) => {
+            if parameter != "1" {
+                format!("\x1b[1;{parameter}{final_byte}").into_bytes()
+            } else {
+                format!("\x1bO{final_byte}").into_bytes()
+            }
+        }
+        FunctionalKey::Tilde(number) => {
+            if parameter != "1" {
+                format!("\x1b[{number};{parameter}~").into_bytes()
+            } else {
+                format!("\x1b[{number}~").into_bytes()
+            }
+        }
+    };
+    Some(bytes)
+}
+
+/// Encode a key with Kitty keyboard progressive enhancements.
+#[allow(clippy::too_many_arguments)]
+fn kitty_key_bytes(
+    key: &Key,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+    flags: u16,
+    event_type: u8,
+    unshifted: Option<char>,
+    shifted: Option<char>,
+    text: Option<&str>,
+) -> Option<Vec<u8>> {
+    let all_keys = flags & 8 != 0;
+    let event = if flags & 2 != 0 { event_type.max(1) } else { 1 };
+    if let Key::Named(named) = key
+        && let Some(bytes) = functional_sequence(named, modifiers, application_cursor, flags, event)
+    {
+        return Some(bytes);
+    }
+    let ctrl = modifiers.control_key();
+    let alt = modifiers.alt_key();
+    let super_key = modifiers.super_key();
+    let shift = modifiers.shift_key();
+    let text_key = key_text(key);
+    let base_codepoint = match key {
+        Key::Character(value) => {
+            unshifted.or_else(|| value.chars().next().map(|ch| ch.to_ascii_lowercase()))
+        }
+        Key::Named(NamedKey::Space) => Some(' '),
+        Key::Named(NamedKey::Enter) => Some('\r'),
+        Key::Named(NamedKey::Tab) => Some('\t'),
+        Key::Named(NamedKey::Backspace) => Some('\x7f'),
+        Key::Named(NamedKey::Escape) => Some('\x1b'),
+        _ => None,
+    };
+    if let Key::Named(named) = key {
+        let code = match named {
+            NamedKey::Enter => 13,
+            NamedKey::Tab => 9,
+            NamedKey::Backspace => 127,
+            NamedKey::Escape => 27,
+            NamedKey::Space => 32,
+            _ => 0,
+        };
+        if code != 0 {
+            let modified = ctrl
+                || alt
+                || super_key
+                || (shift
+                    && matches!(named, NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace));
+            if !all_keys {
+                if !modified {
+                    if matches!(named, NamedKey::Escape) {
+                        return Some(kitty_csi_u(27, modifiers, flags, event, None, text));
+                    }
+                    if event == 3 {
+                        return None;
+                    }
+                    return Some(match named {
+                        NamedKey::Enter => b"\r".to_vec(),
+                        NamedKey::Tab => b"\t".to_vec(),
+                        NamedKey::Backspace => vec![0x7f],
+                        NamedKey::Space => b" ".to_vec(),
+                        _ => return None,
+                    });
+                }
+                return Some(kitty_csi_u(code, modifiers, flags, event, shifted, text));
+            }
+            return Some(kitty_csi_u(code, modifiers, flags, event, shifted, text));
+        }
+        if all_keys {
+            let modifier_code = match named {
+                NamedKey::Shift => Some(57441),
+                NamedKey::Control => Some(57442),
+                NamedKey::Alt => Some(57443),
+                NamedKey::Super => Some(57444),
+                _ => None,
+            };
+            if let Some(code) = modifier_code {
+                return Some(kitty_csi_u(code, modifiers, flags, event, None, None));
+            }
+        }
+        return None;
+    }
+    let code = base_codepoint? as u32;
+    let modified = ctrl || alt || super_key;
+    if !all_keys {
+        if !modified {
+            if event == 3 {
+                return None;
+            }
+            if let Some(text) = text_key {
+                return Some(text.as_bytes().to_vec());
+            }
+            return None;
+        }
+        return Some(kitty_csi_u(code, modifiers, flags, event, shifted, text));
+    }
+    Some(kitty_csi_u(code, modifiers, flags, event, shifted, text))
+}
+
+/// Encode modified keys for xterm modifyOtherKeys fallback.
+fn modify_other_keys_bytes(
+    key: &Key,
+    modifiers: ModifiersState,
+    unshifted: Option<char>,
+) -> Option<Vec<u8>> {
+    if modifiers.super_key() {
+        return None;
+    }
+    let ctrl = modifiers.control_key();
+    let alt = modifiers.alt_key();
+    let shift = modifiers.shift_key();
+    let (code, modified) = match key {
+        Key::Named(NamedKey::Enter) => (13, ctrl || alt || shift),
+        Key::Named(NamedKey::Tab) => (9, ctrl || alt || shift),
+        Key::Named(NamedKey::Backspace) => (127, ctrl || alt || shift),
+        Key::Named(NamedKey::Escape) => (27, ctrl || alt || shift),
+        Key::Named(NamedKey::Space) => (32, ctrl || alt),
+        Key::Character(value) if ctrl || alt => {
+            let ch =
+                unshifted.or_else(|| value.chars().next().map(|ch| ch.to_ascii_lowercase()))?;
+            (ch as u32, true)
+        }
+        _ => return None,
+    };
+    if !modified {
+        return None;
+    }
+    let parameter = modifier_parameter(modifiers);
+    Some(format!("\x1b[27;{parameter};{code}~").into_bytes())
+}
+
+/// Legacy xterm key encoding.
+fn legacy_key_bytes(
     key: &Key,
     modifiers: ModifiersState,
     application_cursor: bool,
 ) -> Option<Vec<u8>> {
-    let ctrl = modifiers.control_key();
-    let super_key = modifiers.super_key();
-    if ctrl && !super_key {
-        if matches!(key, Key::Named(NamedKey::Space)) {
-            return Some(vec![0]);
-        }
-        if let Key::Character(text) = key {
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next())
-                && let Some(byte) = control_byte(ch)
-            {
-                return Some(vec![byte]);
-            }
-        }
+    if modifiers.super_key() {
+        return None;
     }
-    if !ctrl
-        && !super_key
-        && let Some(text) = key_text(key)
-    {
+    let ctrl = modifiers.control_key();
+    let alt = modifiers.alt_key();
+    if let Some(text) = key_text(key) {
+        if ctrl {
+            let byte = if matches!(key, Key::Named(NamedKey::Space)) {
+                0
+            } else {
+                let mut chars = text.chars();
+                let first = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                control_byte(first)?
+            };
+            let mut output = Vec::new();
+            if alt {
+                output.push(0x1b);
+            }
+            output.push(byte);
+            return Some(output);
+        }
+        if alt {
+            let mut output = vec![0x1b];
+            output.extend_from_slice(text.as_bytes());
+            return Some(output);
+        }
         return Some(text.as_bytes().to_vec());
     }
     let Key::Named(named) = key else {
@@ -1876,8 +2227,17 @@ fn terminal_key_bytes(
     };
     let parameter = modifier_parameter(modifiers);
     let bytes = match named {
-        NamedKey::Enter => vec![b'\r'],
-        NamedKey::Backspace => vec![0x7f],
+        NamedKey::Enter => {
+            if alt {
+                vec![0x1b, b'\r']
+            } else {
+                vec![b'\r']
+            }
+        }
+        NamedKey::Backspace => {
+            let byte = if ctrl { 0x08 } else { 0x7f };
+            if alt { vec![0x1b, byte] } else { vec![byte] }
+        }
         NamedKey::Tab => {
             if modifiers.shift_key() {
                 if parameter == 2 {
@@ -1885,11 +2245,19 @@ fn terminal_key_bytes(
                 } else {
                     format!("\x1b[1;{parameter}Z").into_bytes()
                 }
+            } else if alt {
+                vec![0x1b, b'\t']
             } else {
                 vec![b'\t']
             }
         }
-        NamedKey::Escape => vec![0x1b],
+        NamedKey::Escape => {
+            if alt {
+                vec![0x1b, 0x1b]
+            } else {
+                vec![0x1b]
+            }
+        }
         NamedKey::Delete => tilde_sequence(3, parameter),
         NamedKey::Insert => tilde_sequence(2, parameter),
         NamedKey::PageUp => tilde_sequence(5, parameter),
@@ -1929,6 +2297,95 @@ fn terminal_key_bytes(
     Some(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn terminal_key_bytes_with(
+    key: &Key,
+    modifiers: ModifiersState,
+    encoding: KeyEncoding,
+    unshifted: Option<char>,
+    shifted: Option<char>,
+    text: Option<&str>,
+) -> Option<Vec<u8>> {
+    let flags = if modifiers.super_key() {
+        0
+    } else {
+        encoding.kitty_flags
+    };
+    if flags & 0x9 != 0 {
+        return kitty_key_bytes(
+            key,
+            modifiers,
+            encoding.application_cursor,
+            flags,
+            encoding.event_type,
+            unshifted,
+            shifted,
+            text,
+        );
+    }
+    if encoding.modify_other_keys
+        && let Some(bytes) = modify_other_keys_bytes(key, modifiers, unshifted)
+    {
+        return Some(bytes);
+    }
+    legacy_key_bytes(key, modifiers, encoding.application_cursor)
+}
+
+/// Encode a key event with the active terminal keyboard protocol.
+fn encode_key_event(
+    event: &KeyEvent,
+    modifiers: ModifiersState,
+    encoding: KeyEncoding,
+) -> Option<Vec<u8>> {
+    // Windows and some layouts report AltGr as Ctrl+Alt while also producing
+    // printable text. Send that text instead of a Ctrl+Alt escape sequence.
+    if modifiers.control_key()
+        && modifiers.alt_key()
+        && !modifiers.super_key()
+        && let Some(text) = event.text.as_deref()
+        && !text.is_empty()
+        && text.chars().all(|ch| !ch.is_control())
+    {
+        return Some(text.as_bytes().to_vec());
+    }
+    let unshifted_key = event.key_without_modifiers();
+    let unshifted = match &unshifted_key {
+        Key::Character(value) => value.chars().next(),
+        _ => None,
+    };
+    let logical = key_text(&event.logical_key).and_then(|value| value.chars().next());
+    let shifted = if modifiers.shift_key() {
+        logical.filter(|ch| !ch.is_control() && Some(*ch) != unshifted)
+    } else {
+        None
+    };
+    terminal_key_bytes_with(
+        &event.logical_key,
+        modifiers,
+        encoding,
+        unshifted,
+        shifted,
+        event.text.as_deref(),
+    )
+}
+
+/// Encode a terminal keypress with legacy xterm rules.
+#[cfg(test)]
+fn terminal_key_bytes(
+    key: &Key,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    terminal_key_bytes_with(
+        key,
+        modifiers,
+        KeyEncoding::legacy(application_cursor),
+        None,
+        None,
+        None,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingId {
     Theme,
@@ -1952,6 +2409,7 @@ enum SettingId {
     HighContrast,
     LocalHistory,
     Osc52Clipboard,
+    PasteGuard,
     EfficiencyMode,
     TrimWorkingSets,
 }
@@ -1975,7 +2433,8 @@ impl SettingId {
             | Self::StartupBanner
             | Self::HighContrast
             | Self::LocalHistory
-            | Self::Osc52Clipboard => "Terminal",
+            | Self::Osc52Clipboard
+            | Self::PasteGuard => "Terminal",
             Self::RestoreSession | Self::RestoreScrollback => "Session",
             Self::EfficiencyMode | Self::TrimWorkingSets => "Performance",
         }
@@ -2258,6 +2717,8 @@ fn main() -> Result<()> {
         default_shell: args.shell.clone(),
         default_tab_title: initial_title,
         mouse_down: None,
+        wheel_line_remainder: 0.0,
+        wheel_notch_remainder: 0.0,
         banner: session_banner,
         banner_visible,
         proxy,
@@ -2280,12 +2741,17 @@ fn main() -> Result<()> {
         selection_start: None,
         selection_end: None,
         mouse_cell: (0, 0),
+        last_click_at: None,
+        last_click_cell: (0, 0),
+        click_count: 0,
+        last_tab_click: None,
         selecting: false,
         clipboard,
         cursor_position: (0.0, 0.0),
         should_exit: false,
         dragging_split: false,
         dragging_tab: None,
+        dragging_scrollbar: false,
         open_menu: None,
         help_panel: None,
         help_scroll: 0,
@@ -2329,6 +2795,7 @@ fn main() -> Result<()> {
         palette_selection: 0,
         rename_input: None,
         pending_paste: None,
+        pending_paste_risks: Vec::new(),
         search_query: None,
         search_matches: Vec::new(),
         search_selection: 0,
@@ -2452,6 +2919,13 @@ fn main() -> Result<()> {
                 if bell {
                     app.ring_bell();
                 }
+                if app.banner_visible
+                    && any_changed
+                    && app.active_terminal().parser.screen().alternate_screen()
+                {
+                    app.banner_visible = false;
+                    app.window.request_redraw();
+                }
                 if active_changed {
                     app.update_window_title();
                 }
@@ -2533,31 +3007,60 @@ fn main() -> Result<()> {
                         if app.modal_overlay_open() || app.banner_visible {
                             return;
                         }
-                        let amount = match delta {
-                            winit::event::MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
-                            winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0) as i32,
-                        };
-                        if amount != 0 && (app.modifiers.control_key() || app.modifiers.super_key())
+                        if (MENU_BAR_HEIGHT..TAB_BAR_HEIGHT)
+                            .contains(&(app.cursor_position.1.max(0.0) as u32))
                         {
-                            let next = if amount > 0 {
-                                app.settings.font_size.saturating_add(1)
-                            } else {
-                                app.settings.font_size.saturating_sub(1)
+                            let lines = match delta {
+                                winit::event::MouseScrollDelta::LineDelta(_, y) => {
+                                    f64::from(y) * 3.0
+                                }
+                                winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 8.0,
                             };
-                            app.set_font_size(next);
+                            let steps = accumulate_wheel(&mut app.wheel_line_remainder, lines);
+                            let count = app.tabs.len();
+                            if steps != 0 && count > 1 {
+                                let next = if steps > 0 {
+                                    (app.active_tab + count - 1) % count
+                                } else {
+                                    (app.active_tab + 1) % count
+                                };
+                                app.activate_tab(next);
+                            }
                             return;
                         }
-                        if amount != 0 {
+                        let lines = match delta {
+                            winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y) * 3.0,
+                            winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 8.0,
+                        };
+                        let steps = accumulate_wheel(&mut app.wheel_line_remainder, lines);
+                        if steps == 0 {
+                            return;
+                        }
+                        app.wheel_notch_remainder += f64::from(steps) / 3.0;
+                        let notches_signed = app.wheel_notch_remainder.trunc() as i32;
+                        app.wheel_notch_remainder -= f64::from(notches_signed);
+                        if app.modifiers.control_key() || app.modifiers.super_key() {
+                            if notches_signed != 0 {
+                                let next = if notches_signed > 0 {
+                                    app.settings.font_size.saturating_add(1)
+                                } else {
+                                    app.settings.font_size.saturating_sub(1)
+                                };
+                                app.set_font_size(next);
+                            }
+                            return;
+                        }
+                        if notches_signed != 0 {
                             app.mouse_cell =
                                 app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
-                            let notches = (amount.unsigned_abs() as usize / 3).max(1);
-                            if app.report_mouse_wheel(amount > 0, notches) {
+                            let notches = notches_signed.unsigned_abs() as usize;
+                            if app.report_mouse_wheel(notches_signed > 0, notches) {
                                 return;
                             }
                             if !app.modifiers.shift_key()
                                 && app.active_terminal().parser.screen().alternate_screen()
                             {
-                                let key = if amount > 0 {
+                                let key = if notches_signed > 0 {
                                     NamedKey::ArrowUp
                                 } else {
                                     NamedKey::ArrowDown
@@ -2572,8 +3075,11 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
+                        if notches_signed == 0 {
+                            return;
+                        }
                         let terminal = app.active_terminal();
-                        let target = (terminal.scroll + amount)
+                        let target = (terminal.scroll + steps)
                             .clamp(0, terminal.parser.screen().scrollback_len() as i32);
                         app.scroll_terminal(target);
                     }
@@ -2612,6 +3118,11 @@ fn main() -> Result<()> {
                             app.window.request_redraw();
                             return;
                         }
+                        if app.dragging_scrollbar {
+                            app.scrollbar_drag(position.y);
+                            app.window.request_redraw();
+                            return;
+                        }
                         if app.active_overlay().is_none()
                             && !app.banner_visible
                             && app.tabs[app.active_tab].right.is_some()
@@ -2640,6 +3151,24 @@ fn main() -> Result<()> {
                         }
                     }
                     WindowEvent::MouseInput { state, button, .. } => {
+                        let Some(code) = (match button {
+                            winit::event::MouseButton::Left => Some(0u8),
+                            winit::event::MouseButton::Middle => Some(1),
+                            winit::event::MouseButton::Right => Some(2),
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        if state == ElementState::Released && app.mouse_down == Some(code) {
+                            app.mouse_down = None;
+                            let (mode, _) = app.mouse_protocol();
+                            if mode != MouseProtocolMode::None && mode != MouseProtocolMode::Press {
+                                let bits = mouse_modifier_bits(app.modifiers);
+                                let _ = app.send_mouse_report(code + bits, true);
+                            }
+                            app.window.request_redraw();
+                            return;
+                        }
                         if state == ElementState::Released
                             && button == winit::event::MouseButton::Left
                             && app.dragging_split
@@ -2652,6 +3181,14 @@ fn main() -> Result<()> {
                             && button == winit::event::MouseButton::Left
                             && app.dragging_tab.take().is_some()
                         {
+                            app.window.request_redraw();
+                            return;
+                        }
+                        if state == ElementState::Released
+                            && button == winit::event::MouseButton::Left
+                            && app.dragging_scrollbar
+                        {
+                            app.dragging_scrollbar = false;
                             app.window.request_redraw();
                             return;
                         }
@@ -2695,14 +3232,6 @@ fn main() -> Result<()> {
                                 return;
                             }
                         }
-                        let Some(code) = (match button {
-                            winit::event::MouseButton::Left => Some(0u8),
-                            winit::event::MouseButton::Middle => Some(1),
-                            winit::event::MouseButton::Right => Some(2),
-                            _ => None,
-                        }) else {
-                            return;
-                        };
                         let is_left = code == 0;
                         app.mouse_cell =
                             app.pixel_to_cell(app.cursor_position.0, app.cursor_position.1);
@@ -2729,6 +3258,8 @@ fn main() -> Result<()> {
                                 let bar = app.top_bar(size.width);
                                 if bar.status.is_some_and(|rect| rect.contains(x, y)) {
                                     app.open_menu = None;
+                                    app.settings_open = true;
+                                    app.settings_selection = 0;
                                     app.window.request_redraw();
                                     return;
                                 }
@@ -2791,8 +3322,22 @@ fn main() -> Result<()> {
                                         app.activate_tab(index);
                                         app.dragging_tab = Some(index);
                                     }
-                                } else if !app.settings.window_decorations {
-                                    let _ = app.window.drag_window();
+                                } else {
+                                    let now = Instant::now();
+                                    let double =
+                                        app.last_tab_click.is_some_and(|(last, last_x)| {
+                                            now.duration_since(last) <= Duration::from_millis(400)
+                                                && last_x.abs_diff(x) <= 8
+                                        });
+                                    app.last_tab_click = Some((now, x));
+                                    if double {
+                                        app.last_tab_click = None;
+                                        if let Err(err) = app.open_tab(None, Vec::new(), None) {
+                                            eprintln!("rusmux: could not open tab: {err:#}");
+                                        }
+                                    } else if !app.settings.window_decorations {
+                                        let _ = app.window.drag_window();
+                                    }
                                 }
                                 app.window.request_redraw();
                                 return;
@@ -2809,6 +3354,34 @@ fn main() -> Result<()> {
                                     return;
                                 }
                             }
+                            if app.settings.show_scrollbar && y >= TAB_BAR_HEIGHT {
+                                let (pane_origin, pane_width) = {
+                                    let tab = &app.tabs[app.active_tab];
+                                    if tab.right.is_some() {
+                                        let left_w = split_left_width(size.width, tab.split_ratio);
+                                        if app.active_right_pane {
+                                            (
+                                                left_w + SPLIT_GUTTER,
+                                                split_right_width(size.width, tab.split_ratio),
+                                            )
+                                        } else {
+                                            (0, left_w)
+                                        }
+                                    } else {
+                                        (0, size.width)
+                                    }
+                                };
+                                let track_top = TAB_BAR_HEIGHT + app.padding();
+                                let track_bottom = size.height.saturating_sub(app.padding());
+                                let gutter_x = pane_origin + pane_width.saturating_sub(8);
+                                if x >= gutter_x && y >= track_top && y <= track_bottom {
+                                    app.scrollbar_drag(f64::from(y));
+                                    app.dragging_scrollbar = true;
+                                    app.selecting = false;
+                                    app.window.request_redraw();
+                                    return;
+                                }
+                            }
                             if (app.modifiers.control_key() || app.modifiers.super_key())
                                 && let Some(uri) = hyperlink_at(
                                     app.active_terminal(),
@@ -2821,37 +3394,57 @@ fn main() -> Result<()> {
                                 return;
                             }
                         }
-                        if app.pointer_in_active_terminal() && !app.modifiers.shift_key() {
+                        if state == ElementState::Pressed
+                            && app.pointer_in_active_terminal()
+                            && !app.modifiers.shift_key()
+                        {
                             let (mode, _) = app.mouse_protocol();
                             if mode != MouseProtocolMode::None {
-                                let bits = mouse_modifier_bits(app.modifiers);
-                                match state {
-                                    ElementState::Pressed => {
-                                        if app.mouse_down.is_none() {
-                                            app.mouse_down = Some(code);
-                                            let _ = app.send_mouse_report(code + bits, false);
-                                        }
-                                        return;
-                                    }
-                                    ElementState::Released => {
-                                        let was_down = app.mouse_down == Some(code);
-                                        if was_down {
-                                            app.mouse_down = None;
-                                        }
-                                        if was_down && mode != MouseProtocolMode::Press {
-                                            let _ = app.send_mouse_report(code + bits, true);
-                                        }
-                                        return;
+                                if app.mouse_down.is_none() {
+                                    let bits = mouse_modifier_bits(app.modifiers);
+                                    if app.send_mouse_report(code + bits, false) {
+                                        app.mouse_down = Some(code);
                                     }
                                 }
+                                app.window.request_redraw();
+                                return;
                             }
+                        }
+                        if code == 2
+                            && state == ElementState::Pressed
+                            && app.pointer_in_active_terminal()
+                        {
+                            if app.selection_start.zip(app.selection_end).is_some() {
+                                app.copy_selection_to_clipboard();
+                                app.selection_start = None;
+                                app.selection_end = None;
+                            } else {
+                                app.paste_from_clipboard();
+                            }
+                            app.window.request_redraw();
+                            return;
                         }
                         if is_left {
                             match state {
                                 ElementState::Pressed => {
-                                    app.selecting = true;
-                                    app.selection_start = Some(app.mouse_cell);
-                                    app.selection_end = Some(app.mouse_cell);
+                                    let now = Instant::now();
+                                    let repeated = app.last_click_at.is_some_and(|last| {
+                                        now.duration_since(last) <= Duration::from_millis(400)
+                                    }) && app.last_click_cell == app.mouse_cell;
+                                    app.click_count = if repeated {
+                                        app.click_count.saturating_add(1).min(3)
+                                    } else {
+                                        1
+                                    };
+                                    app.last_click_at = Some(now);
+                                    app.last_click_cell = app.mouse_cell;
+                                    if app.click_count == 2 || app.click_count == 3 {
+                                        app.select_word_or_line(app.click_count == 3);
+                                    } else {
+                                        app.selecting = true;
+                                        app.selection_start = Some(app.mouse_cell);
+                                        app.selection_end = Some(app.mouse_cell);
+                                    }
                                 }
                                 ElementState::Released => {
                                     app.selecting = false;
@@ -3118,6 +3711,8 @@ fn terminal_query_responses(
         pixel_width,
         pixel_height,
         &private_modes,
+        terminal.modes.keyboard_flags(),
+        terminal.modes.modify_other_keys(),
         foreground,
         background,
     )
@@ -3683,13 +4278,63 @@ impl App {
             self.set_notice("Clipboard has no text");
             return;
         };
-        if is_multiline_paste(&text) {
+        let bracketed = self.active_terminal().parser.screen().bracketed_paste();
+        let risks = if self.settings.paste_guard {
+            command_guard::assess_paste(&text)
+        } else {
+            Vec::new()
+        };
+        if !risks.is_empty() {
             self.pending_paste = Some(text);
+            self.pending_paste_risks = risks.into_iter().map(|risk| risk.label).collect();
+            self.set_notice("Review the risky paste before sending");
+        } else if is_multiline_paste(&text) && !bracketed {
+            self.pending_paste = Some(text);
+            self.pending_paste_risks.clear();
         } else {
             self.send_paste(&text);
             self.set_notice("Pasted from clipboard");
         }
         self.window.request_redraw();
+    }
+
+    fn scrollbar_drag(&mut self, pointer_y: f64) {
+        let size = self.window.inner_size();
+        let padding = self.padding();
+        let (scrollback, rows) = {
+            let terminal = self.active_terminal();
+            (terminal.parser.screen().scrollback_len(), terminal.rows)
+        };
+        if scrollback == 0 {
+            return;
+        }
+        let track_top = TAB_BAR_HEIGHT + padding;
+        let track_height = size
+            .height
+            .saturating_sub(padding.saturating_mul(2).saturating_add(TAB_BAR_HEIGHT));
+        let thumb_height = scrollbar_thumb_position(0, scrollback, rows, track_height)
+            .map_or(0, |(_, height)| height);
+        let target =
+            scrollbar_drag_target(pointer_y, track_top, track_height, thumb_height, scrollback);
+        self.scroll_terminal(target);
+    }
+
+    fn select_word_or_line(&mut self, triple: bool) {
+        let cell = self.mouse_cell;
+        let bounds = {
+            let screen = self.active_terminal().parser.screen();
+            if triple {
+                line_cell_bounds(screen, cell.0)
+            } else {
+                word_cell_bounds(screen, cell.0, cell.1)
+            }
+        };
+        if let Some((start, end)) = bounds {
+            self.selection_start = Some((cell.0, start));
+            self.selection_end = Some((cell.0, end));
+            self.selecting = false;
+            self.window.request_redraw();
+        }
     }
 
     fn scroll_terminal(&mut self, target: i32) {
@@ -4478,13 +5123,23 @@ impl App {
 
     fn handle_paste_confirmation_key(&mut self, event: &KeyEvent) {
         match event.logical_key {
-            Key::Named(NamedKey::Escape) => self.pending_paste = None,
+            Key::Named(NamedKey::Escape) => {
+                self.pending_paste = None;
+                self.pending_paste_risks.clear();
+            }
             Key::Named(NamedKey::Enter) => {
+                let risky = !self.pending_paste_risks.is_empty();
+                self.pending_paste_risks.clear();
                 if let Some(text) = self.pending_paste.take() {
                     if self.input_locked {
                         self.set_notice("Input is locked - paste cancelled");
                     } else {
                         self.send_paste(&text);
+                        self.set_notice(if risky {
+                            "Risky paste confirmed and sent"
+                        } else {
+                            "Pasted from clipboard"
+                        });
                     }
                 }
             }
@@ -4673,6 +5328,11 @@ impl App {
                 on_off(self.settings.allow_osc52),
             ),
             (
+                SettingId::PasteGuard,
+                "Paste guard",
+                on_off(self.settings.paste_guard),
+            ),
+            (
                 SettingId::RestoreSession,
                 "Restore session",
                 on_off(self.settings.restore_session),
@@ -4714,16 +5374,7 @@ impl App {
         let (Some(start), Some(end)) = (self.selection_start, self.selection_end) else {
             return false;
         };
-        let (a, b) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let text = self
-            .active_terminal()
-            .parser
-            .screen()
-            .contents_between(a.0, a.1, b.0, b.1);
+        let text = selected_contents(self.active_terminal().parser.screen(), start, end);
         let copied = self
             .clipboard
             .as_mut()
@@ -4831,6 +5482,9 @@ impl App {
             }
             SettingId::Osc52Clipboard => {
                 self.settings.allow_osc52 = !self.settings.allow_osc52;
+            }
+            SettingId::PasteGuard => {
+                self.settings.paste_guard = !self.settings.paste_guard;
             }
             SettingId::Bell => {
                 self.settings.bell_enabled = !self.settings.bell_enabled;
@@ -5203,16 +5857,48 @@ impl App {
         }
         let bracketed = self.active_terminal().parser.screen().bracketed_paste();
         let text = sanitize_paste_text(text);
+        let mut payload = Vec::with_capacity(text.len() + 12);
         if bracketed {
-            self.write_input(b"\x1b[200~");
+            payload.extend_from_slice(b"\x1b[200~");
         }
-        self.write_input(text.as_bytes());
+        payload.extend_from_slice(text.as_bytes());
         if bracketed {
-            self.write_input(b"\x1b[201~");
+            payload.extend_from_slice(b"\x1b[201~");
         }
+        self.write_input(&payload);
     }
 
     fn key_input(&mut self, event: KeyEvent) {
+        if event.state == ElementState::Released {
+            if self.input_locked
+                || self.banner_visible
+                || self.open_menu.is_some()
+                || self.active_overlay().is_some()
+            {
+                return;
+            }
+            let (application_cursor, kitty_flags, modify_other_keys) = {
+                let terminal = self.active_terminal();
+                (
+                    terminal.parser.screen().application_cursor(),
+                    terminal.modes.keyboard_flags(),
+                    terminal.modes.modify_other_keys(),
+                )
+            };
+            if kitty_flags & 2 == 0 {
+                return;
+            }
+            let encoding = KeyEncoding {
+                application_cursor,
+                kitty_flags,
+                modify_other_keys,
+                event_type: 3,
+            };
+            if let Some(bytes) = encode_key_event(&event, self.modifiers, encoding) {
+                self.write_input(&bytes);
+            }
+            return;
+        }
         if event.state != ElementState::Pressed {
             return;
         }
@@ -5482,6 +6168,7 @@ impl App {
                 event.logical_key,
                 Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
             )
+            && self.tabs[self.active_tab].right.is_some()
         {
             self.focus_other_pane();
             return;
@@ -5505,13 +6192,18 @@ impl App {
             || (super_key
                 && !ctrl
                 && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v")))
+            || (cfg!(windows)
+                && ctrl
+                && !shift
+                && !self.modifiers.alt_key()
+                && matches!(event.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("v")))
             || (shift && matches!(event.logical_key, Key::Named(NamedKey::Insert)));
         if paste_shortcut {
             self.paste_from_clipboard();
             return;
         }
         if !command_mod && shift {
-            match event.logical_key {
+            match &event.logical_key {
                 Key::Named(NamedKey::PageUp) => {
                     let terminal = self.active_terminal();
                     let target = terminal.scroll + i32::from(terminal.rows);
@@ -5540,10 +6232,21 @@ impl App {
             self.set_notice("Input is locked - press Ctrl+Shift+L to unlock");
             return;
         }
-        let application_cursor = self.active_terminal().parser.screen().application_cursor();
-        if let Some(bytes) =
-            terminal_key_bytes(&event.logical_key, self.modifiers, application_cursor)
-        {
+        let (application_cursor, kitty_flags, modify_other_keys) = {
+            let terminal = self.active_terminal();
+            (
+                terminal.parser.screen().application_cursor(),
+                terminal.modes.keyboard_flags(),
+                terminal.modes.modify_other_keys(),
+            )
+        };
+        let encoding = KeyEncoding {
+            application_cursor,
+            kitty_flags,
+            modify_other_keys,
+            event_type: if event.repeat { 2 } else { 1 },
+        };
+        if let Some(bytes) = encode_key_event(&event, self.modifiers, encoding) {
             self.write_input(&bytes);
         }
     }
@@ -5787,6 +6490,8 @@ impl App {
                     status_color,
                 );
             }
+            let cursor_x = self.cursor_position.0.max(0.0) as u32;
+            let cursor_y = self.cursor_position.1.max(0.0) as u32;
             for (index, name) in tab_names
                 .iter()
                 .enumerate()
@@ -5802,7 +6507,14 @@ impl App {
                 );
                 let _tab_clip = ClipGuard::new(tab_rect);
                 let active = index == self.active_tab;
-                let tab_bg = if active { 0x0024_2734 } else { 0x0018_1A24 };
+                let hovered = tab_rect.contains(cursor_x, cursor_y);
+                let tab_bg = if active {
+                    0x0024_2734
+                } else if hovered {
+                    0x001E_212E
+                } else {
+                    0x0018_1A24
+                };
                 fill_rect(
                     buffer,
                     size.width,
@@ -5833,6 +6545,7 @@ impl App {
                     bar.font_size,
                     if active { foreground } else { 0x008F_93A2 },
                 );
+                let close_hovered = close_rect.contains(cursor_x, cursor_y);
                 fill_rect(
                     buffer,
                     size.width,
@@ -5841,7 +6554,13 @@ impl App {
                     MENU_BAR_HEIGHT + 7,
                     close_rect.w,
                     TAB_ROW_HEIGHT.saturating_sub(14),
-                    if active { 0x0030_3546 } else { 0x001F_2430 },
+                    if close_hovered {
+                        0x005A_2733
+                    } else if active {
+                        0x0030_3546
+                    } else {
+                        0x001F_2430
+                    },
                 );
                 draw_text(
                     &self.font,
@@ -5855,7 +6574,13 @@ impl App {
                     "x",
                     bar.metric,
                     bar.font_size,
-                    if active { foreground } else { 0x008F_93A2 },
+                    if close_hovered {
+                        0x00FF_FFFF
+                    } else if active {
+                        foreground
+                    } else {
+                        0x008F_93A2
+                    },
                 );
                 if active {
                     fill_rect(
@@ -5879,7 +6604,11 @@ impl App {
                 bar.plus.y,
                 bar.plus.w,
                 bar.plus.h,
-                0x0024_2734,
+                if bar.plus.contains(cursor_x, cursor_y) {
+                    0x0032_3648
+                } else {
+                    0x0024_2734
+                },
             );
             draw_text(
                 &self.font,
@@ -6765,24 +7494,44 @@ impl App {
         } else if overlay == Some(OverlayKind::PendingPaste)
             && let Some(text) = &self.pending_paste
         {
-            let rect = modal_rect(size, 540, 132, 16);
+            let risks = &self.pending_paste_risks;
+            const WARNING: u32 = 0x00FF_D166;
+            let line_h = ui_metric.height + 5;
+            let risk_rows = risks.len().min(4) as u32;
+            let desired_h = if risks.is_empty() {
+                132
+            } else {
+                150 + risk_rows * line_h
+            };
+            let rect = modal_rect(size, 580, desired_h, 16);
             let _clip = ClipGuard::new(rect);
             ui_rect!(rect.x, rect.y, rect.w, rect.h, 0x0024_2734);
-            ui_rect!(rect.x, rect.y, rect.w, 2, accent);
+            ui_rect!(
+                rect.x,
+                rect.y,
+                rect.w,
+                2,
+                if risks.is_empty() { accent } else { WARNING }
+            );
             let preview = sanitize_window_title(text.lines().next().unwrap_or_default());
+            let (heading, heading_color) = if risks.is_empty() {
+                (
+                    format!("Paste {} lines into the shell?", paste_line_count(text)),
+                    foreground,
+                )
+            } else {
+                ("Paste guard: review this risky command".to_owned(), WARNING)
+            };
             ui_text!(
                 rect.x + 18,
                 rect.y + 16,
-                &fit_text(
-                    &format!("Paste {} lines into the shell?", paste_line_count(text)),
-                    rect.w.saturating_sub(36),
-                    ui_metric
-                ),
-                foreground
+                &fit_text(&heading, rect.w.saturating_sub(36), ui_metric),
+                heading_color
             );
+            let mut y = rect.y + 16 + ui_metric.height + 8;
             ui_text!(
                 rect.x + 18,
-                rect.y + 16 + ui_metric.height + 8,
+                y,
                 &fit_text(
                     &format!("Preview: {preview}"),
                     rect.w.saturating_sub(36),
@@ -6790,14 +7539,25 @@ impl App {
                 ),
                 foreground
             );
+            y += line_h;
+            for risk in risks.iter().take(4) {
+                ui_text!(
+                    rect.x + 18,
+                    y,
+                    &fit_text(&format!("! {risk}"), rect.w.saturating_sub(36), ui_metric),
+                    WARNING
+                );
+                y += line_h;
+            }
+            let footer = if risks.is_empty() {
+                "Enter paste   Esc cancel"
+            } else {
+                "Enter send anyway   Esc cancel"
+            };
             ui_text!(
                 rect.x + 18,
                 rect.bottom().saturating_sub(ui_metric.height + 14),
-                &fit_text(
-                    "Enter paste   Esc cancel",
-                    rect.w.saturating_sub(36),
-                    ui_metric
-                ),
+                &fit_text(footer, rect.w.saturating_sub(36), ui_metric),
                 accent
             );
         } else if overlay == Some(OverlayKind::Search)
@@ -8107,6 +8867,98 @@ fn scrollbar_thumb_position(
     Some((top, thumb_height))
 }
 
+/// Map a scrollbar pointer position to a scroll value. The top of the track
+/// shows the oldest output and the bottom shows the newest output.
+fn scrollbar_drag_target(
+    pointer_y: f64,
+    track_top: u32,
+    track_height: u32,
+    thumb_height: u32,
+    scrollback_len: usize,
+) -> i32 {
+    if scrollback_len == 0 || track_height == 0 {
+        return 0;
+    }
+    let travel = f64::from(track_height.saturating_sub(thumb_height).max(1));
+    let thumb = f64::from(thumb_height.min(track_height));
+    let position = (pointer_y - f64::from(track_top) - thumb / 2.0).clamp(0.0, travel);
+    let ratio = position / travel;
+    let scroll = scrollback_len as f64 * (1.0 - ratio);
+    scroll.round().clamp(0.0, scrollback_len as f64) as i32
+}
+
+/// Copy text for an inclusive selection. `vt100::Screen::contents_between`
+/// treats the end column as exclusive, so add one to keep the final cell.
+fn selected_contents(screen: &vt100::Screen, start: (u16, u16), end: (u16, u16)) -> String {
+    let (a, b) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let cols = screen.size().1.get();
+    let end_col = b.1.saturating_add(1).min(cols);
+    screen.contents_between(a.0, a.1, b.0, end_col)
+}
+
+fn is_word_cell_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | '\\' | ':' | '@' | '~' | '\'' | '"'
+        )
+}
+
+fn cell_char(screen: &vt100::Screen, row: u16, col: u16) -> Option<char> {
+    let cell = screen.cell(row, col)?;
+    if cell.is_wide_continuation() {
+        return None;
+    }
+    cell.contents().chars().next()
+}
+
+/// Word selection bounds for double-click: paths, flags, and identifiers stay
+/// together, while punctuation and whitespace select a single cell.
+fn word_cell_bounds(screen: &vt100::Screen, row: u16, col: u16) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    if row >= rows.get() || col >= cols.get() {
+        return None;
+    }
+    let ch = cell_char(screen, row, col)?;
+    if ch.is_whitespace() || !is_word_cell_char(ch) {
+        return Some((col, col));
+    }
+    let mut start = col;
+    while start > 0 && cell_char(screen, row, start - 1).is_some_and(is_word_cell_char) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < cols.get() && cell_char(screen, row, end + 1).is_some_and(is_word_cell_char) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+/// Line selection bounds for triple-click, trimmed to visible text.
+fn line_cell_bounds(screen: &vt100::Screen, row: u16) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    if row >= rows.get() {
+        return None;
+    }
+    let mut first = None;
+    let mut last = 0u16;
+    for col in 0..cols.get() {
+        if let Some(ch) = cell_char(screen, row, col)
+            && !ch.is_whitespace()
+        {
+            if first.is_none() {
+                first = Some(col);
+            }
+            last = col;
+        }
+    }
+    first.map(|first| (first, last.max(first)))
+}
+
 fn find_terminal_matches(terminal: &mut Terminal, query: &str) -> Vec<usize> {
     find_screen_matches(terminal.parser.screen_mut(), query)
 }
@@ -8729,18 +9581,22 @@ fn color_rgb(color: vt100::Color, default: u32) -> u32 {
 }
 
 #[cfg(test)]
+mod stress_tests;
+
+#[cfg(test)]
 mod security_tests {
     use super::{
-        CellMetric, HyperlinkSpan, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT, TAB_BAR_HEIGHT,
-        TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, append_sanitized_text, can_pause_terminal,
-        cell_vertical_metrics, concise_tab_title, cursor_key_bytes, cursor_should_show,
-        cursor_style_kind, decode_osc52, dim_color, div255, effective_high_contrast,
-        encode_mouse_event, find_screen_matches, fit_text, fonts, grid_size, hyperlink_contains,
-        is_invisible_format_char, is_multiline_paste, key_text, load_font, measure_cell,
-        modal_rect, normalize_tab_name, output_frame_due, paste_line_count, percentile_ms,
-        rasterize_glyph, sanitize_paste_text, sanitize_snapshot_line, sanitize_window_title,
-        scrollback_snapshot_from_parser, scrollbar_thumb_position, settings, should_throttle_child,
-        should_trim_working_set, terminal_key_bytes, top_bar_layout, unique_tab_names,
+        CellMetric, HyperlinkSpan, KeyEncoding, MAX_TAB_NAME_CHARS, MENU_BAR_HEIGHT,
+        TAB_BAR_HEIGHT, TAB_MAX_WIDTH, TerminalCallbacks, TopBarLayout, accumulate_wheel,
+        append_sanitized_text, can_pause_terminal, cell_vertical_metrics, concise_tab_title,
+        cursor_key_bytes, cursor_should_show, cursor_style_kind, decode_osc52, dim_color, div255,
+        effective_high_contrast, encode_mouse_event, find_screen_matches, fit_text, fonts,
+        grid_size, hyperlink_contains, is_invisible_format_char, is_multiline_paste, key_text,
+        load_font, measure_cell, modal_rect, normalize_tab_name, output_frame_due,
+        paste_line_count, percentile_ms, rasterize_glyph, sanitize_paste_text,
+        sanitize_snapshot_line, sanitize_window_title, scrollback_snapshot_from_parser,
+        scrollbar_thumb_position, settings, should_throttle_child, should_trim_working_set,
+        terminal_key_bytes, terminal_key_bytes_with, top_bar_layout, unique_tab_names,
         validate_hyperlink_uri, visible_hyperlink_ranges, wrap_text,
     };
     use std::time::Duration;
@@ -8920,6 +9776,221 @@ mod security_tests {
         }
     }
 
+    fn kitty(key: &Key, modifiers: ModifiersState, flags: u16, event_type: u8) -> Option<Vec<u8>> {
+        terminal_key_bytes_with(
+            key,
+            modifiers,
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: flags,
+                modify_other_keys: false,
+                event_type,
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn kitty_keyboard_disambiguates_modified_keys_for_tuis() {
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            kitty(&enter, ModifiersState::SHIFT, 5, 1),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            kitty(&enter, ModifiersState::CONTROL, 5, 1),
+            Some(b"\x1b[13;5u".to_vec())
+        );
+        assert_eq!(
+            kitty(&enter, ModifiersState::ALT, 5, 1),
+            Some(b"\x1b[13;3u".to_vec())
+        );
+        assert_eq!(
+            kitty(&enter, ModifiersState::empty(), 5, 1),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            kitty(&Key::Named(NamedKey::Escape), ModifiersState::empty(), 5, 1),
+            Some(b"\x1b[27u".to_vec())
+        );
+        assert_eq!(
+            kitty(&Key::Named(NamedKey::Tab), ModifiersState::SHIFT, 5, 1),
+            Some(b"\x1b[9;2u".to_vec())
+        );
+        assert_eq!(
+            kitty(
+                &Key::Named(NamedKey::Backspace),
+                ModifiersState::CONTROL,
+                5,
+                1
+            ),
+            Some(b"\x1b[127;5u".to_vec())
+        );
+        assert_eq!(
+            kitty(&Key::Character("c".into()), ModifiersState::CONTROL, 5, 1),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        assert_eq!(
+            kitty(&Key::Character("x".into()), ModifiersState::ALT, 5, 1),
+            Some(b"\x1b[120;3u".to_vec())
+        );
+        assert_eq!(
+            kitty(&Key::Character("A".into()), ModifiersState::SHIFT, 5, 1),
+            Some(b"A".to_vec())
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_reports_alternate_keys_events_and_text() {
+        let ctrl_shift = terminal_key_bytes_with(
+            &Key::Character("A".into()),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: 5,
+                modify_other_keys: false,
+                event_type: 1,
+            },
+            Some('a'),
+            Some('A'),
+            None,
+        );
+        assert_eq!(ctrl_shift, Some(b"\x1b[97:65;6u".to_vec()));
+
+        let release = terminal_key_bytes_with(
+            &Key::Character("c".into()),
+            ModifiersState::CONTROL,
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: 7,
+                modify_other_keys: false,
+                event_type: 3,
+            },
+            Some('c'),
+            None,
+            None,
+        );
+        assert_eq!(release, Some(b"\x1b[99;5:3u".to_vec()));
+
+        let repeat = terminal_key_bytes_with(
+            &Key::Named(NamedKey::Enter),
+            ModifiersState::SHIFT,
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: 7,
+                modify_other_keys: false,
+                event_type: 2,
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(repeat, Some(b"\x1b[13;2:2u".to_vec()));
+
+        let text = terminal_key_bytes_with(
+            &Key::Character("A".into()),
+            ModifiersState::SHIFT,
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: 4 | 8 | 16,
+                modify_other_keys: false,
+                event_type: 1,
+            },
+            Some('a'),
+            Some('A'),
+            Some("A"),
+        );
+        assert_eq!(text, Some(b"\x1b[97:65;2;65u".to_vec()));
+
+        let plain = terminal_key_bytes_with(
+            &Key::Character("a".into()),
+            ModifiersState::empty(),
+            KeyEncoding {
+                application_cursor: false,
+                kitty_flags: 8,
+                modify_other_keys: false,
+                event_type: 1,
+            },
+            Some('a'),
+            None,
+            None,
+        );
+        assert_eq!(plain, Some(b"\x1b[97u".to_vec()));
+    }
+
+    #[test]
+    fn modify_other_keys_and_legacy_alt_and_control_encoding_stay_compatible() {
+        let modified = KeyEncoding {
+            application_cursor: false,
+            kitty_flags: 0,
+            modify_other_keys: true,
+            event_type: 1,
+        };
+        assert_eq!(
+            terminal_key_bytes_with(
+                &Key::Named(NamedKey::Enter),
+                ModifiersState::SHIFT,
+                modified,
+                None,
+                None,
+                None,
+            ),
+            Some(b"\x1b[27;2;13~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes_with(
+                &Key::Named(NamedKey::Backspace),
+                ModifiersState::CONTROL,
+                modified,
+                None,
+                None,
+                None,
+            ),
+            Some(b"\x1b[27;5;127~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes_with(
+                &Key::Character("A".into()),
+                ModifiersState::SHIFT,
+                modified,
+                Some('a'),
+                Some('A'),
+                Some("A"),
+            ),
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&Key::Character("x".into()), ModifiersState::ALT, false),
+            Some(b"\x1bx".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                &Key::Character("c".into()),
+                ModifiersState::CONTROL | ModifiersState::ALT,
+                false
+            ),
+            Some(vec![0x1b, 0x03])
+        );
+        assert_eq!(
+            terminal_key_bytes(&Key::Named(NamedKey::Enter), ModifiersState::ALT, false),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&Key::Named(NamedKey::Backspace), ModifiersState::ALT, false),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                &Key::Named(NamedKey::Backspace),
+                ModifiersState::CONTROL,
+                false
+            ),
+            Some(vec![0x08])
+        );
+    }
+
     #[test]
     fn osc52_writes_are_bounded_and_strip_terminal_controls() {
         let encoded = base64::Engine::encode(
@@ -8984,6 +10055,17 @@ mod security_tests {
         assert!(cursor_should_show(true, true, ms(1060), None));
         assert!(cursor_should_show(true, true, ms(2500), Some(ms(2000))));
         assert!(!cursor_should_show(true, true, ms(2600), Some(ms(2000))));
+    }
+
+    #[test]
+    fn wheel_accumulator_keeps_small_touchpad_deltas() {
+        let mut remainder = 0.0;
+        assert_eq!(accumulate_wheel(&mut remainder, 0.4), 0);
+        assert!(remainder > 0.0);
+        assert_eq!(accumulate_wheel(&mut remainder, 0.8), 1);
+        assert_eq!(accumulate_wheel(&mut remainder, -1.5), -1);
+        let mut remainder = 0.0;
+        assert_eq!(accumulate_wheel(&mut remainder, 3.0), 3);
     }
 
     #[test]

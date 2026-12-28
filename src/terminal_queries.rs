@@ -13,6 +13,8 @@ pub fn responses(
     pixel_width: u16,
     pixel_height: u16,
     private_modes: &[(u16, bool)],
+    keyboard_flags: u16,
+    modify_other_keys: bool,
     foreground: u32,
     background: u32,
 ) -> Vec<u8> {
@@ -47,6 +49,13 @@ pub fn responses(
                     ),
                     (b'c', b"") | (b'c', b"0") => output.extend_from_slice(b"\x1b[?1;2c"),
                     (b'c', b">") | (b'c', b">0") => output.extend_from_slice(b"\x1b[>0;276;0c"),
+                    (b'u', b"?") => {
+                        output.extend_from_slice(format!("\x1b[?{keyboard_flags}u").as_bytes())
+                    }
+                    (b'm', b"?4") => {
+                        let mode = u8::from(modify_other_keys) * 2;
+                        output.extend_from_slice(format!("\x1b[>4;{mode}m").as_bytes());
+                    }
                     (b't', b"14") if pixel_width > 0 && pixel_height > 0 => output
                         .extend_from_slice(
                             format!("\x1b[4;{pixel_height};{pixel_width}t").as_bytes(),
@@ -172,6 +181,8 @@ mod tests {
             800,
             480,
             &[(1, true), (25, false), (1004, true), (2004, true)],
+            5,
+            false,
             0x0011_2233,
             0x0044_5566,
         )
@@ -219,6 +230,8 @@ mod tests {
             0,
             &[],
             0,
+            false,
+            0,
             0,
         );
         assert_eq!(replies, b"\x1b[8;24;80t");
@@ -227,9 +240,26 @@ mod tests {
     #[test]
     fn preserves_partial_queries_across_output_chunks() {
         let mut pending = Vec::new();
-        assert!(responses(&mut pending, b"\x1b[", 0, 0, 24, 80, 0, 0, &[], 0, 0).is_empty());
+        assert!(
+            responses(
+                &mut pending,
+                b"\x1b[",
+                0,
+                0,
+                24,
+                80,
+                0,
+                0,
+                &[],
+                0,
+                false,
+                0,
+                0
+            )
+            .is_empty()
+        );
         assert_eq!(
-            responses(&mut pending, b"6n", 0, 0, 24, 80, 0, 0, &[], 0, 0),
+            responses(&mut pending, b"6n", 0, 0, 24, 80, 0, 0, &[], 0, false, 0, 0),
             b"\x1b[1;1R"
         );
         assert!(pending.is_empty());
@@ -242,7 +272,44 @@ mod tests {
             b"\x1b[?2026;0$y\x1b[?1;1$y\x1b[?25;2$y\x1b[?1004;1$y\x1b[4;0$y"
         );
         let mut pending = Vec::new();
-        responses(&mut pending, &vec![b'x'; 1024], 0, 0, 1, 1, 0, 0, &[], 0, 0);
+        responses(
+            &mut pending,
+            &vec![b'x'; 1024],
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            &[],
+            0,
+            false,
+            0,
+            0,
+        );
         assert!(pending.len() <= 256);
+    }
+
+    #[test]
+    fn reports_kitty_keyboard_flags_and_modify_other_keys_mode() {
+        assert_eq!(query(b"\x1b[?u"), b"\x1b[?5u");
+        assert_eq!(query(b"\x1b[?4m"), b"\x1b[>4;0m");
+        let mut pending = Vec::new();
+        let reply = responses(
+            &mut pending,
+            b"\x1b[?u\x1b[?4m",
+            0,
+            0,
+            24,
+            80,
+            0,
+            0,
+            &[],
+            3,
+            true,
+            0,
+            0,
+        );
+        assert_eq!(reply, b"\x1b[?3u\x1b[>4;2m");
     }
 }

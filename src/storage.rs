@@ -29,8 +29,16 @@ pub fn read_limited_string(path: &Path, max_bytes: u64, label: &str) -> Result<S
             max_bytes / 1024
         );
     }
-    let file =
-        fs::File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening {label} {}", path.display()))?;
     let mut source = String::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_string(&mut source)
@@ -109,6 +117,7 @@ pub fn append_private(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options
         .open(path)

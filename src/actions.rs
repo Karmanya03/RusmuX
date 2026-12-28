@@ -128,6 +128,54 @@ pub const QUICK_ACTIONS: &[QuickAction] = &[
         unix_command: "ss -lunp 2>/dev/null || netstat -lunp 2>/dev/null",
         windows_command: "Get-NetUDPEndpoint | Sort-Object LocalPort | Format-Table -AutoSize",
     },
+    QuickAction {
+        title: "Running services",
+        group: ActionGroup::Security,
+        unix_command: "systemctl list-units --type=service --state=running --no-pager 2>/dev/null | head -n 40 || service --status-all 2>/dev/null | head -n 40",
+        windows_command: "Get-Service | Where-Object Status -eq Running | Sort-Object Name | Select-Object -First 40 Name, DisplayName | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "Startup programs",
+        group: ActionGroup::Security,
+        unix_command: "systemctl list-unit-files --state=enabled --no-pager 2>/dev/null | head -n 40 || ls -1 ~/.config/autostart /etc/xdg/autostart 2>/dev/null | head -n 40",
+        windows_command: "Get-CimInstance Win32_StartupCommand | Select-Object Name, Location, Command | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "Scheduled tasks",
+        group: ActionGroup::Security,
+        unix_command: "crontab -l 2>/dev/null; ls -1 /etc/cron.d 2>/dev/null; systemctl list-timers --all --no-pager 2>/dev/null | head -n 25",
+        windows_command: "Get-ScheduledTask | Where-Object State -ne Disabled | Select-Object -First 25 TaskName, State | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "SSH keys and config",
+        group: ActionGroup::Security,
+        unix_command: "ls -la ~/.ssh 2>/dev/null; [ -f ~/.ssh/config ] && grep -E '^[[:space:]]*(Host|HostName|User) ' ~/.ssh/config | head -n 40",
+        windows_command: "Get-ChildItem \"$env:USERPROFILE\\.ssh\" -ErrorAction SilentlyContinue | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "Recent sign-ins",
+        group: ActionGroup::Security,
+        unix_command: "last -n 15 2>/dev/null || journalctl -n 15 --no-pager 2>/dev/null",
+        windows_command: "Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625} -MaxEvents 12 -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, ProviderName | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "Kernel hardening",
+        group: ActionGroup::Security,
+        unix_command: "uname -r; sysctl kernel.randomize_va_space kernel.kptr_restrict kernel.yama.ptrace_scope 2>/dev/null; getenforce 2>/dev/null || aa-status --enabled 2>/dev/null || true",
+        windows_command: "Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue | Select-Object VirtualizationBasedSecurityStatus, SecurityServicesRunning | Format-List",
+    },
+    QuickAction {
+        title: "Network neighbors",
+        group: ActionGroup::Security,
+        unix_command: "ip neigh 2>/dev/null || arp -an 2>/dev/null | head -n 40",
+        windows_command: "Get-NetNeighbor -ErrorAction SilentlyContinue | Where-Object State -ne Unreachable | Sort-Object IPAddress | Select-Object -First 40 IPAddress, LinkLayerAddress, State | Format-Table -AutoSize",
+    },
+    QuickAction {
+        title: "Secret-like env names",
+        group: ActionGroup::Security,
+        unix_command: "env | cut -d= -f1 | grep -Ei 'pass|secret|token|key|cred' | sort -u | head -n 40",
+        windows_command: "Get-ChildItem Env: | Where-Object { $_.Name -match 'pass|secret|token|key|cred' } | Select-Object -ExpandProperty Name",
+    },
 ];
 
 #[cfg(test)]
@@ -168,6 +216,14 @@ mod tests {
             "Logged-in sessions",
             "Top processes",
             "Listening sockets (UDP)",
+            "Running services",
+            "Startup programs",
+            "Scheduled tasks",
+            "SSH keys and config",
+            "Recent sign-ins",
+            "Kernel hardening",
+            "Network neighbors",
+            "Secret-like env names",
         ] {
             assert!(
                 titles.contains(&expected),
@@ -177,6 +233,44 @@ mod tests {
         for action in QUICK_ACTIONS {
             assert!(!action.unix_command.trim().is_empty());
             assert!(!action.windows_command.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn security_actions_stay_read_only() {
+        for action in QUICK_ACTIONS
+            .iter()
+            .filter(|action| action.group == ActionGroup::Security)
+        {
+            for command in [action.unix_command, action.windows_command] {
+                let lower = command.to_ascii_lowercase();
+                for forbidden in [
+                    "rm -rf",
+                    "mkfs",
+                    "shutdown",
+                    "reboot",
+                    "remove-item -recurse",
+                    "stop-service",
+                    "disable-",
+                    "sudo ",
+                    "kill ",
+                    "set-executionpolicy",
+                ] {
+                    assert!(
+                        !lower.contains(forbidden),
+                        "security action {:?} must stay read-only: {command:?}",
+                        action.title
+                    );
+                }
+                assert!(
+                    !command
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|head| matches!(head, "|>" | ">" | ">&" | "|")),
+                    "security action {:?} must not start with a redirect or pipe",
+                    action.title
+                );
+            }
         }
     }
 }

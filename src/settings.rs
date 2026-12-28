@@ -55,6 +55,30 @@ pub const THEMES: &[ThemePreset] = &[
         foreground: "#1F2430",
         accent: "#0E7490",
     },
+    ThemePreset {
+        name: "Kali",
+        background: "#0B0F14",
+        foreground: "#E4E9F2",
+        accent: "#2BD576",
+    },
+    ThemePreset {
+        name: "Tokyo Night",
+        background: "#1A1B26",
+        foreground: "#C0CAF5",
+        accent: "#7AA2F7",
+    },
+    ThemePreset {
+        name: "Gruvbox",
+        background: "#282828",
+        foreground: "#EBDBB2",
+        accent: "#FABD2F",
+    },
+    ThemePreset {
+        name: "Solarized Dark",
+        background: "#002B36",
+        foreground: "#93A1A1",
+        accent: "#268BD2",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -107,6 +131,7 @@ pub struct Settings {
     pub startup_banner: bool,
     pub bell_enabled: bool,
     pub allow_osc52: bool,
+    pub paste_guard: bool,
     pub restore_session: bool,
     pub restore_scrollback: bool,
 }
@@ -135,6 +160,7 @@ impl Default for Settings {
             startup_banner: true,
             bell_enabled: true,
             allow_osc52: false,
+            paste_guard: true,
             restore_session: true,
             restore_scrollback: false,
         }
@@ -343,6 +369,7 @@ mod tests {
             cursor_shape: CursorShape::Bar,
             cursor_blink: false,
             allow_osc52: true,
+            paste_guard: false,
             ..Settings::default()
         };
         let custom = "#010203".to_owned();
@@ -365,6 +392,7 @@ mod tests {
         assert_eq!(loaded.cursor_shape, CursorShape::Bar);
         assert!(!loaded.cursor_blink);
         assert!(loaded.allow_osc52);
+        assert!(!loaded.paste_guard);
         assert_eq!(loaded.background, custom);
         std::fs::remove_file(path).unwrap();
     }
@@ -387,6 +415,7 @@ mod tests {
         assert_eq!(loaded.cursor_shape, CursorShape::Block);
         assert!(loaded.cursor_blink);
         assert!(!loaded.allow_osc52);
+        assert!(loaded.paste_guard);
         assert!(loaded.show_scrollbar);
         assert!(!loaded.copy_on_select);
         assert!(loaded.startup_banner);
