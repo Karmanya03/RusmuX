@@ -113,6 +113,7 @@ pub struct Settings {
     pub font_family: String,
     pub font_size: u8,
     pub scrollback: usize,
+    pub unlimited_scrollback: bool,
     pub background: String,
     pub foreground: String,
     pub accent: String,
@@ -143,6 +144,7 @@ impl Default for Settings {
             font_family: "auto".into(),
             font_size: 15,
             scrollback: 10_000,
+            unlimited_scrollback: false,
             background: "#101118".into(),
             foreground: "#D9DCE5".into(),
             accent: "#89B4FA".into(),
@@ -216,6 +218,17 @@ impl Settings {
             parse_color(value).with_context(|| format!("invalid {name} color"))?;
         }
         Ok(())
+    }
+
+    /// Scrollback capacity passed to the terminal parser. Unlimited mode keeps
+    /// every row since the parser was created (or since unlimited mode was
+    /// enabled for it).
+    pub fn effective_scrollback(&self) -> usize {
+        if self.unlimited_scrollback {
+            usize::MAX
+        } else {
+            self.scrollback
+        }
     }
 
     pub fn colors(&self) -> (u32, u32, u32) {
@@ -323,6 +336,18 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_scrollback_overrides_the_line_limit() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.effective_scrollback(), 10_000);
+        settings.unlimited_scrollback = true;
+        settings.scrollback = 2_000;
+        assert_eq!(settings.effective_scrollback(), usize::MAX);
+        assert!(settings.validate().is_ok());
+        settings.unlimited_scrollback = false;
+        assert_eq!(settings.effective_scrollback(), 2_000);
+    }
+
+    #[test]
     fn validates_window_options() {
         let mut settings = Settings {
             window_padding: 25,
@@ -358,6 +383,7 @@ mod tests {
             font_family: "Consolas".into(),
             font_size: 18,
             scrollback: 20_000,
+            unlimited_scrollback: true,
             high_contrast: true,
             local_history_enabled: true,
             efficiency_mode: true,
@@ -381,6 +407,7 @@ mod tests {
         assert_eq!(loaded.font_family, "Consolas");
         assert_eq!(loaded.font_size, settings.font_size);
         assert_eq!(loaded.scrollback, settings.scrollback);
+        assert!(loaded.unlimited_scrollback);
         assert_eq!(loaded.efficiency_mode, settings.efficiency_mode);
         assert_eq!(loaded.high_contrast, settings.high_contrast);
         assert_eq!(loaded.local_history_enabled, settings.local_history_enabled);
@@ -425,6 +452,7 @@ mod tests {
         assert!(loaded.bell_enabled);
         assert!(loaded.restore_session);
         assert!(!loaded.restore_scrollback);
+        assert!(!loaded.unlimited_scrollback);
         std::fs::remove_file(path).unwrap();
     }
 

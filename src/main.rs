@@ -2600,6 +2600,7 @@ enum SettingId {
     Theme,
     FontFamily,
     FontSize,
+    UnlimitedScrollback,
     Scrollback,
     Background,
     Foreground,
@@ -2638,7 +2639,8 @@ impl SettingId {
             | Self::Foreground
             | Self::Accent => "Appearance",
             Self::WindowDecorations | Self::RememberWindowSize | Self::CopyOnSelect => "Window",
-            Self::Scrollback
+            Self::UnlimitedScrollback
+            | Self::Scrollback
             | Self::MouseClickCursor
             | Self::Bell
             | Self::StartupBanner
@@ -2824,7 +2826,7 @@ fn main() -> Result<()> {
             proxy.clone(),
             cols,
             rows,
-            settings.scrollback,
+            settings.effective_scrollback(),
             layout.and_then(|layout| layout.left_directory.as_deref()),
             HistoryCapture {
                 path: history_path.clone(),
@@ -2869,7 +2871,7 @@ fn main() -> Result<()> {
                 proxy.clone(),
                 pane_cols,
                 pane_rows,
-                settings.scrollback,
+                settings.effective_scrollback(),
                 layout.and_then(|layout| layout.right_directory.as_deref()),
                 HistoryCapture {
                     path: history_path.clone(),
@@ -4065,6 +4067,18 @@ fn sanitize_snapshot_line(line: &str) -> String {
 
 /// Capture a bounded plain-text tail of a pane's scrollback and visible screen.
 /// Plain text keeps restoration safe (no escape sequences) and cheap.
+fn apply_terminal_scrollback_capacity(terminal: &mut Terminal, capacity: usize) {
+    if terminal.scrollback == capacity {
+        return;
+    }
+    terminal.scrollback = capacity;
+    let screen = terminal.parser.screen_mut();
+    screen.set_scrollback_capacity(capacity);
+    let max_scroll = screen.scrollback_len().min(i32::MAX as usize) as i32;
+    terminal.scroll = terminal.scroll.clamp(0, max_scroll);
+    screen.set_scrollback(terminal.scroll as usize);
+}
+
 fn terminal_scrollback_snapshot(
     terminal: &mut Terminal,
     max_bytes: usize,
@@ -4871,7 +4885,7 @@ impl App {
             self.proxy.clone(),
             cols,
             rows,
-            self.settings.scrollback,
+            self.settings.effective_scrollback(),
             working_directory.as_deref(),
             HistoryCapture {
                 path: self.history_path.clone(),
@@ -4963,7 +4977,7 @@ impl App {
             self.proxy.clone(),
             cols,
             rows,
-            self.settings.scrollback,
+            self.settings.effective_scrollback(),
             working_directory.as_deref(),
             HistoryCapture {
                 path: self.history_path.clone(),
@@ -5051,6 +5065,47 @@ impl App {
     fn save_settings(&self) {
         if let Err(err) = self.settings.save(&self.settings_path) {
             eprintln!("rusmux: could not save preferences: {err:#}");
+        }
+    }
+
+    fn setting_disabled(&self, setting: SettingId) -> bool {
+        setting == SettingId::Scrollback && self.settings.unlimited_scrollback
+    }
+
+    fn step_settings_selection(
+        &mut self,
+        entries: &[(SettingId, &'static str, String)],
+        forward: bool,
+    ) {
+        let len = entries.len();
+        if len == 0 {
+            return;
+        }
+        let mut index = self.settings_selection.min(len - 1);
+        for _ in 0..len {
+            let next = if forward {
+                (index + 1).min(len - 1)
+            } else {
+                index.saturating_sub(1)
+            };
+            if next == index {
+                return;
+            }
+            index = next;
+            if !self.setting_disabled(entries[index].0) {
+                self.settings_selection = index;
+                return;
+            }
+        }
+    }
+
+    fn apply_scrollback_limits(&mut self) {
+        let capacity = self.settings.effective_scrollback();
+        for tab in &mut self.tabs {
+            apply_terminal_scrollback_capacity(&mut tab.terminal, capacity);
+            if let Some(right) = &mut tab.right {
+                apply_terminal_scrollback_capacity(&mut right.terminal, capacity);
+            }
         }
     }
 
@@ -5449,6 +5504,13 @@ impl App {
                 "< Off >".to_owned()
             }
         };
+        let checkbox = |value: bool| {
+            if value {
+                "[x] Enabled".to_owned()
+            } else {
+                "[ ] Disabled".to_owned()
+            }
+        };
         let mut entries = vec![
             (
                 SettingId::Theme,
@@ -5541,8 +5603,13 @@ impl App {
                 on_off(self.settings.mouse_click_cursor),
             ),
             (
+                SettingId::UnlimitedScrollback,
+                "Unlimited scrollback",
+                checkbox(self.settings.unlimited_scrollback),
+            ),
+            (
                 SettingId::Scrollback,
-                "Scrollback",
+                "Scrollback lines",
                 format!("< {} lines >", self.settings.scrollback),
             ),
             (SettingId::Bell, "Bell", on_off(self.settings.bell_enabled)),
@@ -5691,6 +5758,9 @@ impl App {
                 if let Some((index, is_value)) =
                     settings_click_target(size, ui_metric, &entries, selected, x, y)
                 {
+                    if self.setting_disabled(entries[index].0) {
+                        return;
+                    }
                     self.settings_selection = index;
                     if is_value {
                         self.adjust_setting(1);
@@ -5815,12 +5885,10 @@ impl App {
         let delta = steps.unsigned_abs() as usize;
         match self.active_overlay() {
             Some(OverlayKind::Settings) => {
-                let count = self.settings_entries().len();
-                self.settings_selection = if up {
-                    self.settings_selection.saturating_sub(delta)
-                } else {
-                    (self.settings_selection + delta).min(count.saturating_sub(1))
-                };
+                let entries = self.settings_entries();
+                for _ in 0..delta {
+                    self.step_settings_selection(&entries, !up);
+                }
             }
             Some(OverlayKind::Palette) => {
                 let count = self.filtered_palette_actions().len();
@@ -5871,6 +5939,9 @@ impl App {
         else {
             return;
         };
+        if self.setting_disabled(setting) {
+            return;
+        }
         match setting {
             SettingId::FontFamily => {
                 self.cycle_font_family(direction);
@@ -5886,12 +5957,19 @@ impl App {
                 let size = self.window.inner_size();
                 self.resize(size);
             }
+            SettingId::UnlimitedScrollback => {
+                self.settings.unlimited_scrollback = !self.settings.unlimited_scrollback;
+                self.apply_scrollback_limits();
+            }
             SettingId::Scrollback => {
                 self.settings.scrollback = self
                     .settings
                     .scrollback
                     .saturating_add_signed(isize::from(direction) * 1000)
                     .clamp(1000, 100_000);
+                if !self.settings.unlimited_scrollback {
+                    self.apply_scrollback_limits();
+                }
             }
             SettingId::Theme => {
                 let count = settings::THEMES.len();
@@ -6008,12 +6086,8 @@ impl App {
         let selected = entries[self.settings_selection].0;
         match event.logical_key {
             Key::Named(NamedKey::Escape) => self.settings_open = false,
-            Key::Named(NamedKey::ArrowUp) => {
-                self.settings_selection = self.settings_selection.saturating_sub(1)
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.settings_selection = (self.settings_selection + 1).min(entries.len() - 1)
-            }
+            Key::Named(NamedKey::ArrowUp) => self.step_settings_selection(&entries, false),
+            Key::Named(NamedKey::ArrowDown) => self.step_settings_selection(&entries, true),
             Key::Named(NamedKey::ArrowLeft) if selected != SettingId::TrimWorkingSets => {
                 self.adjust_setting(-1)
             }
@@ -7282,6 +7356,7 @@ impl App {
                 theme: self.settings.theme_name(),
                 renderer: renderer_label,
                 scrollback: self.settings.scrollback,
+                unlimited_scrollback: self.settings.unlimited_scrollback,
                 tab_count: self.tabs.len(),
                 input_locked: self.input_locked,
             };
@@ -7496,6 +7571,7 @@ impl App {
             const PANEL_TEXT: u32 = 0x00E2_E7F0;
             const PANEL_LABEL: u32 = 0x00C3_CAD6;
             const PANEL_MUTED: u32 = 0x0091_9AB0;
+            const PANEL_DISABLED: u32 = 0x0057_606F;
             const PANEL_SELECTED: u32 = 0x001D_3345;
             let geometry = settings_panel_geometry(size, ui_metric);
             let rect = geometry.rect;
@@ -7611,7 +7687,11 @@ impl App {
                     ui_text!(panel_x + 22, y, &heading, PANEL_ACCENT);
                     continue;
                 }
-                if index == selected_index {
+                let disabled = settings_entries
+                    .get(index)
+                    .is_some_and(|(id, _, _)| *id == SettingId::Scrollback)
+                    && self.settings.unlimited_scrollback;
+                if index == selected_index && !disabled {
                     ui_rect!(
                         panel_x + 10,
                         y.saturating_sub(2),
@@ -7631,7 +7711,9 @@ impl App {
                     panel_x + 22,
                     y,
                     &fit_text(label, value_offset.saturating_sub(34), ui_metric),
-                    if index == selected_index {
+                    if disabled {
+                        PANEL_DISABLED
+                    } else if index == selected_index {
                         PANEL_TEXT
                     } else {
                         PANEL_LABEL
@@ -7642,7 +7724,9 @@ impl App {
                     panel_x + value_offset,
                     y,
                     &value,
-                    if index == selected_index {
+                    if disabled {
+                        PANEL_DISABLED
+                    } else if index == selected_index {
                         PANEL_ACCENT
                     } else {
                         PANEL_MUTED
@@ -8364,6 +8448,7 @@ struct BannerDetails<'a> {
     theme: &'a str,
     renderer: &'a str,
     scrollback: usize,
+    unlimited_scrollback: bool,
     tab_count: usize,
     input_locked: bool,
 }
@@ -8419,6 +8504,11 @@ fn draw_banner(
     let info_chars = (info_w / metric.width.max(1)).max(20) as usize;
     let field = |label: &str, value: &str| format!("{label:<10}: {value}");
     let separator: String = "-".repeat(info_chars.clamp(10, 28));
+    let scrollback_text = if details.unlimited_scrollback {
+        "Unlimited".to_owned()
+    } else {
+        format!("{} lines", details.scrollback)
+    };
     let mut info: Vec<(String, u32)> = vec![
         (
             format!("{}@{}", session.username, session.machine),
@@ -8451,10 +8541,7 @@ fn draw_banner(
             ),
             BANNER_MUTED,
         ),
-        (
-            field("Scrollback", &format!("{} lines", details.scrollback)),
-            BANNER_MUTED,
-        ),
+        (field("Scrollback", &scrollback_text), BANNER_MUTED),
         (
             field("Tabs", &format!("{} open", details.tab_count)),
             BANNER_MUTED,
@@ -10942,6 +11029,35 @@ mod security_tests {
         assert!(!bell.load(Ordering::Relaxed));
         parser.process(b"\x1bg");
         assert!(bell.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unlimited_scrollback_capacity_changes_live_and_shrinks_cleanly() {
+        use std::num::NonZeroU16;
+
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(40).unwrap(), 3);
+        for index in 0..10 {
+            parser.process(format!("line {index}\r\n").as_bytes());
+        }
+        assert_eq!(parser.screen().scrollback_len(), 3);
+        parser.screen_mut().set_scrollback_capacity(usize::MAX);
+        assert_eq!(parser.screen().scrollback_capacity(), usize::MAX);
+        for index in 10..2_010 {
+            parser.process(format!("line {index}\r\n").as_bytes());
+        }
+        assert!(parser.screen().scrollback_len() >= 2_000);
+        let oldest = parser.screen().scrollback_len();
+        parser.screen_mut().set_scrollback(oldest);
+        assert_eq!(parser.screen().scrollback(), oldest);
+        parser.screen_mut().set_scrollback_capacity(5);
+        assert_eq!(parser.screen().scrollback_len(), 5);
+        assert!(parser.screen().scrollback() <= 5);
+        parser.screen_mut().set_scrollback_capacity(8);
+        for index in 2_010..2_020 {
+            parser.process(format!("line {index}\r\n").as_bytes());
+        }
+        assert_eq!(parser.screen().scrollback_len(), 8);
     }
 
     #[test]

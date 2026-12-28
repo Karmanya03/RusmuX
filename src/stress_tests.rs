@@ -297,6 +297,16 @@ fn settings_validation_bounds_font_padding_scrollback_and_themes() {
             (1_000..=100_000).contains(&scrollback),
             "scrollback {scrollback}"
         );
+        let unlimited = settings::Settings {
+            unlimited_scrollback: true,
+            scrollback,
+            ..Default::default()
+        };
+        assert_eq!(
+            unlimited.validate().is_ok(),
+            (1_000..=100_000).contains(&scrollback),
+            "unlimited scrollback {scrollback}"
+        );
     }
     for (index, theme) in settings::THEMES.iter().enumerate() {
         let mut settings = settings::Settings::default();
